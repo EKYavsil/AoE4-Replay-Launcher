@@ -339,6 +339,8 @@ _COUNTER_TABS = ("Profile games", "Custom games")
 # where one lands — right after clicking Search, for instance. Opening the first
 # tip into that half-settled surface is what could leave one behind.
 _HOVER_SETTLE_SECONDS = 2.0
+# While a roster tip is up, how often the pointer is checked against its name.
+ROSTER_TIP_CHECK_MS = 150
 
 # Game-mode filter: dropdown label -> aoe4world `leaderboard` value (None = no filter,
 # applied server-side alongside the date `since`). FFA is quick-match only in AoE4
@@ -1239,10 +1241,14 @@ class Panel(ctk.CTk):
         # check for a newer app release in the background (Velopack auto-update)
         threading.Thread(target=self._check_for_updates, daemon=True).start()
         self._start_game_watch()  # lock Play/Delete while AoE4 is open (registry watch)
-        # An always-on, per-hover-independent backstop for a stranded roster tooltip
-        # (see _roster_tip_watchdog): the per-show poll can die and leave a tip up
-        # forever; this loop lives for the whole session and can always reclaim it.
-        self._roster_tip_watchdog_job = self.after(1000, self._roster_tip_watchdog)
+        # Minimizing the window drops an open roster tip. The handler sees every
+        # child's <Unmap> too (the toplevel's tag is on all of them), so it acts
+        # only on the window's own.
+        self.bind(
+            "<Unmap>",
+            lambda event: self._hide_roster_tip() if event.widget is self else None,
+            add="+",
+        )
 
     # ---- Steam sign-in ----------------------------------------------------
 
@@ -2209,6 +2215,11 @@ class Panel(ctk.CTk):
 
         if self._resize_snapshot_active or not hasattr(self, "reference_canvas"):
             return
+        if getattr(self, "_roster_tip_shown", False):
+            # The frame below may be grabbed off the screen: take the tip down
+            # and repaint first, or it would be frozen into the picture.
+            self._hide_roster_tip()
+            self._repaint_now()
         if self._resize_snapshot_finish_job is not None:
             with contextlib.suppress(Exception):
                 self.after_cancel(self._resize_snapshot_finish_job)
@@ -2345,6 +2356,18 @@ class Panel(ctk.CTk):
         self._resize_snapshot_edge = ""
         self._schedule_stable_snapshot(180)
 
+    def _repaint_now(self) -> None:
+        """Paint the window now (what is pending, children included), so a grab
+        taken right after sees the current state."""
+        with contextlib.suppress(Exception):
+            if os.name == "nt":
+                # RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW
+                ctypes.windll.user32.RedrawWindow(
+                    ctypes.c_void_p(self._native_window_handle()), None, None,
+                    0x0001 | 0x0080 | 0x0100,
+                )
+            self.update_idletasks()
+
     def _schedule_stable_snapshot(self, delay: int = 250) -> None:
         """Refresh the next resize frame after the live UI has become idle."""
 
@@ -2361,6 +2384,11 @@ class Panel(ctk.CTk):
         self._stable_snapshot_job = None
         if self._stable_snapshot_busy or self._resize_snapshot_active:
             return
+        if getattr(self, "_roster_tip_shown", False):
+            # A capture now would hold the tip; take it once the tip is gone.
+            self._schedule_stable_snapshot(400)
+            return
+        tips_before = getattr(self, "_roster_tip_shows", 0)
         with contextlib.suppress(Exception):
             if os.name == "nt":
                 user32 = ctypes.windll.user32
@@ -2400,6 +2428,9 @@ class Panel(ctk.CTk):
                 and captured_geometry == current
                 and source.size == current[2:]
                 and not self._resize_snapshot_active
+                # A tip shown while the grab ran may be in the picture: drop it.
+                and getattr(self, "_roster_tip_shows", 0) == tips_before
+                and not getattr(self, "_roster_tip_shown", False)
             ):
                 self._stable_snapshot_source = source
                 self._stable_snapshot_size = current[2:]
@@ -2431,14 +2462,15 @@ class Panel(ctk.CTk):
             return
         compact = event.width < 1600
         compact_nav = event.width < 1800
+        # Every search box in every tab is this wide: Profile Games, Custom
+        # Games, both Head to Head boxes and the downloaded-replays search.
         if compact:
-            profile_control_width, h2h_entry_width = 160, 220
-        elif event.width >= 3000:
-            profile_control_width, h2h_entry_width = 280, 340
+            profile_control_width = 160
         elif event.width >= 2200:
-            profile_control_width, h2h_entry_width = 280, 300
+            profile_control_width = 280
         else:
-            profile_control_width, h2h_entry_width = 240, 265
+            profile_control_width = 240
+        h2h_entry_width = profile_control_width
         signature = (compact, compact_nav, profile_control_width, h2h_entry_width)
         previous_signature = self._responsive_signature
         if signature == previous_signature:
@@ -2458,9 +2490,8 @@ class Panel(ctk.CTk):
         profile_width = sizes["profile_control"]
         action_width = sizes["profile_action"]
         if initial_layout or previous_signature[2] != profile_control_width:
-            self.p_entry.configure(width=profile_width)
-            # The downloaded-replays search matches the profile box's width.
-            self.dl_search.configure(width=profile_width)
+            for box in (self.p_entry, self.c_entry, self.dl_search):
+                box.configure(width=profile_width)
         if initial_layout or previous_signature[3] != h2h_entry_width:
             self.entry1.configure(width=sizes["h2h_entry"])
             self.entry2.configure(width=sizes["h2h_entry"])
@@ -2471,16 +2502,14 @@ class Panel(ctk.CTk):
             self.h_filter_mode.configure(width=action_width)
             search_size = (action_width - 10, 40)
             clear_size = (action_width - 10, 40)
-            self.p_search_btn.configure(width=action_width)
-            self.search_btn.configure(width=action_width)
             self.p_filter_clear.configure(width=action_width)
             self.h_filter_clear.configure(width=action_width)
-            self._set_full_face_button_asset(
-                self.p_search_btn, "theme/button-search-face.png", search_size
-            )
-            self._set_full_face_button_asset(
-                self.search_btn, "theme/button-search-face.png", search_size
-            )
+            # Every tab's Search button: same width, same face.
+            for search in (self.p_search_btn, self.search_btn, self.c_search_btn):
+                search.configure(width=action_width)
+                self._set_full_face_button_asset(
+                    search, "theme/button-search-face.png", search_size
+                )
             self._set_full_face_button_asset(
                 self.p_filter_clear, "theme/button-clear-face.png", clear_size
             )
@@ -5696,7 +5725,7 @@ class Panel(ctk.CTk):
         top.pack(fill="x", padx=38, pady=(7, 7))
         top.pack_propagate(False)
         self._texture_frame(top)
-        self.c_entry = self._entry(top, "Profile ID or player name", 357)
+        self.c_entry = self._entry(top, "Profile ID or player name", 240)  # see responsive layout
         self.c_entry.pack(side="left", padx=(23, 0), pady=19)
         self.c_entry.bind("<Return>", lambda _e: self.on_custom_search())
         self.c_search_btn = self._accent_button(
@@ -5743,6 +5772,9 @@ class Panel(ctk.CTk):
         self.custom_list.pack(fill="both", expand=True, padx=14, pady=(0, 4))
         self._set_scrollbar_visible(self.custom_list, False)
         theme.add_corner_ornaments(games_shell, bg=theme.PANEL_ALT)
+        # The same diamond rule under the search bar as Profile Games and H2H.
+        self.c_filter_rule = theme.PanelBottomRule(parent, bg=theme.PANEL_ALT)
+        self.c_filter_rule.place(x=38, y=89, relwidth=1, width=-76, height=14)
 
     def _build_profile_tab(self, parent: ctk.CTkFrame) -> None:
         self.profile_search_bar = ctk.CTkFrame(
@@ -5752,7 +5784,7 @@ class Panel(ctk.CTk):
         top.pack(fill="x", padx=38, pady=(7, 7))
         top.pack_propagate(False)
         self._texture_frame(top)
-        self.p_entry = self._entry(top, "Profile ID or player name", 357)
+        self.p_entry = self._entry(top, "Profile ID or player name", 240)  # see responsive layout
         self.p_entry.pack(side="left", padx=(23, 0), pady=19)
         self.p_entry.bind("<Return>", lambda _e: self.on_profile_search())
         self.p_search_btn = self._accent_button(
@@ -5855,8 +5887,8 @@ class Panel(ctk.CTk):
         top.pack(fill="x", padx=38, pady=(7, 7))
         top.pack_propagate(False)
         self._texture_frame(top)
-        self.entry1 = self._entry(top, "Player 1 ID or name", 265)
-        self.entry2 = self._entry(top, "Player 2 ID or name", 265)
+        self.entry1 = self._entry(top, "Player 1 ID or name", 240)  # see responsive layout
+        self.entry2 = self._entry(top, "Player 2 ID or name", 240)
         self.entry1.pack(side="left", padx=(23, 0), pady=19)
         self.entry2.pack(side="left", padx=0, pady=19)
         self.search_btn = self._accent_button(
@@ -6170,17 +6202,18 @@ class Panel(ctk.CTk):
         widget.bind("<Leave>", lambda _e: self._hide_roster_tip())
         widget.bind("<Destroy>", lambda _e: self._hide_roster_tip())  # card rebuilt mid-hover
 
-    def _roster_tip_window(self) -> ctk.CTkToplevel:
-        """One reused borderless popup — only ever hidden/shown, never destroyed.
-        A single window can't be left orphaned on screen the way a fresh
-        create-per-hover window can (a missed <Leave> would strand it)."""
+    def _roster_tip_panel(self) -> ctk.CTkFrame:
+        """The roster tip: one panel inside the launcher window, placed over the
+        rest of it while shown and unplaced otherwise.
+
+        Being part of the window, it shares the window's fate: minimizing,
+        switching to another app or a window on top simply cover or hide it
+        along with the launcher, and nothing outside the app can keep it on
+        screen. (It used to be a separate always-on-top window, which outlived
+        all of those and needed a poll, a watchdog and a time cap to reclaim.)"""
         tip = getattr(self, "_roster_tip", None)
         if tip is None or not tip.winfo_exists():
-            tip = ctk.CTkToplevel(self)
-            tip.withdraw()
-            tip.overrideredirect(True)
-            tip.attributes("-topmost", True)
-            self._roster_tip = tip
+            tip = self._roster_tip = ctk.CTkFrame(self, **theme.panel_style(strong=True))
         return tip
 
     def _show_canvas_roster_tip(
@@ -6200,13 +6233,11 @@ class Panel(ctk.CTk):
     ) -> None:
         if self._hover_disarmed():
             return
-        tip = self._roster_tip_window()
+        tip = self._roster_tip_panel()
         for child in tip.winfo_children():  # rebuild the content for this roster
             child.destroy()
-        frame = ctk.CTkFrame(tip, **theme.panel_style(strong=True))
-        frame.pack()
         for player in roster:
-            line = ctk.CTkFrame(frame, fg_color="transparent")
+            line = ctk.CTkFrame(tip, fg_color="transparent")
             line.pack(fill="x", padx=12, pady=3)
             flag = self._civ_image(player.get("civ"))
             # The same empty 38x28 frame the rows use, so a flag and an abbreviation
@@ -6233,35 +6264,36 @@ class Panel(ctk.CTk):
                 font=theme.player_font(player["name"], size=12, weight="normal"),
                 anchor="w",
             ).pack(side="left")
-        # update_idletasks pumps only redraw/geometry (never mouse events), so it's
-        # safe here and gives the real size — needed to keep a tall FFA roster (up to
-        # 8 rows) fully on screen instead of clipped off the bottom edge.
+        # Geometry only (no input events), to learn the real size: a tall FFA
+        # roster (up to 8 rows) must fit inside the window, flipped if need be.
         tip.update_idletasks()
-        h, w = tip.winfo_reqheight(), tip.winfo_reqwidth()
-        screen_h, screen_w = self.winfo_screenheight(), self.winfo_screenwidth()
+        width, height = tip.winfo_reqwidth(), tip.winfo_reqheight()
+        window_w, window_h = self.winfo_width(), self.winfo_height()
+        origin_x = widget.winfo_rootx() - self.winfo_rootx()
+        origin_y = widget.winfo_rooty() - self.winfo_rooty()
         if canvas_bounds is None:
-            x = widget.winfo_rootx()
-            source_top = widget.winfo_rooty()
-            y = source_top + widget.winfo_height() + 4
+            left, top, bottom = origin_x, origin_y, origin_y + widget.winfo_height()
             self._roster_tip_canvas_source = None
         else:
             x1, y1, _x2, y2 = canvas_bounds
-            x = widget.winfo_rootx() + round(x1)
-            source_top = widget.winfo_rooty() + round(y1)
-            y = widget.winfo_rooty() + round(y2) + 4
+            left, top, bottom = origin_x + round(x1), origin_y + round(y1), origin_y + round(y2)
             self._roster_tip_canvas_source = (widget, canvas_bounds)
-        if y + h > screen_h - 8:  # would overflow the bottom -> flip above the name
-            y = max(8, source_top - h - 4)
-        if x + w > screen_w - 8:  # would overflow the right -> pull it left
-            x = max(8, screen_w - w - 8)
-        tip.geometry(f"+{x}+{y}")
-        tip.deiconify()
-        tip.lift()
+        # Below the name, or above it when that would run off the window; never
+        # over the name itself, so the pointer stays on what it is hovering.
+        y = bottom + 4 if bottom + 4 + height <= window_h - 8 else max(8, top - height - 4)
+        x = max(8, min(left, window_w - width - 8))
+        # Mark it shown and start the pointer check before it goes on screen, so
+        # nothing that fails from here on can leave a tip up with no check.
         self._roster_tip_src = widget
-        self._roster_tip_shown = True  # our intent — poll keys off this, not winfo_viewable
-        self._roster_tip_deadline = time.monotonic() + 15.0  # last-resort auto-hide cap
-        if getattr(self, "_roster_tip_poll", None) is None:
-            self._roster_tip_poll = self.after(120, self._poll_roster_tip)
+        self._roster_tip_shown = True
+        self._roster_tip_shows = getattr(self, "_roster_tip_shows", 0) + 1
+        self._schedule_roster_tip_check()
+        try:
+            # Tk's own place: these are real pixels, not CTk-scaled units.
+            tk.Frame.place(tip, x=x, y=y)
+            tip.lift()
+        except tk.TclError:
+            self._hide_roster_tip()
 
     def _disarm_hover(self, seconds: float = _HOVER_SETTLE_SECONDS) -> None:
         """Hide any open tip and refuse to open another until the surface settles.
@@ -6276,94 +6308,61 @@ class Panel(ctk.CTk):
         return time.monotonic() < getattr(self, "_hover_armed_at", 0.0)
 
     def _pointer_over_src(self) -> bool:
-        """True only if the pointer is over the source name — or one of its internal
-        child widgets: a CTkLabel is a composite, so winfo_containing returns an inner
-        tk widget, not the CTkLabel object (checking ``is widget`` would always fail
-        and flicker the tip away). Tk hit-testing respects scroll-clipping, DPI and
-        multi-monitor layouts, unlike manual rootx/width bounds math."""
-        canvas_source = getattr(self, "_roster_tip_canvas_source", None)
-        if canvas_source is not None:
-            try:
+        """True only while the pointer is over the hovered name in this app's
+        window: Tk's hit test (``winfo_containing``) answers None when another
+        app's window is under the pointer, so a covered launcher counts as "not
+        over". For a canvas row the pointer must also be inside the name's box."""
+        try:
+            pointer = self.winfo_pointerxy()
+            under = self.winfo_containing(*pointer)
+            if under is None:
+                return False
+            canvas_source = getattr(self, "_roster_tip_canvas_source", None)
+            if canvas_source is not None:
                 canvas, bounds = canvas_source
-                if not canvas.winfo_exists():
+                if not canvas.winfo_exists() or str(under) != str(canvas):
                     return False
-                pointer_x, pointer_y = self.winfo_pointerxy()
-                local_x = pointer_x - canvas.winfo_rootx()
-                local_y = pointer_y - canvas.winfo_rooty()
+                local_x = pointer[0] - canvas.winfo_rootx()
+                local_y = pointer[1] - canvas.winfo_rooty()
                 x1, y1, x2, y2 = bounds
                 return x1 <= local_x <= x2 and y1 <= local_y <= y2
-            except Exception:  # noqa: BLE001 - a stale Canvas means the tip must hide
-                return False
-        widget = getattr(self, "_roster_tip_src", None)
-        try:
+            # A CTk label is a composite: the pointer is over one of its inner
+            # tk widgets, whose path starts with the label's own.
+            widget = getattr(self, "_roster_tip_src", None)
             if widget is None or not widget.winfo_exists():
-                return False
-            under = self.winfo_containing(*self.winfo_pointerxy())
-            if under is None:
                 return False
             wpath, upath = str(widget), str(under)
             return upath == wpath or upath.startswith(wpath + ".")
-        except Exception:  # noqa: BLE001 - any Tk hiccup -> treat as "not over" (hide)
+        except Exception:  # noqa: BLE001 - any Tk hiccup reads as "not over" (hide)
             return False
 
-    def _poll_roster_tip(self) -> None:
-        """Fast (120 ms) safety net for a missed <Leave>: hide once the pointer is no
-        longer over the source name. Keyed off ``_roster_tip_shown`` (our own intent),
-        never ``winfo_viewable()`` — right after ``deiconify`` the window can briefly
-        report not-viewable, and stopping on that used to strand the tip with nothing
-        (not even the deadline, checked only here) left to reclaim it. The always-on
-        ``_roster_tip_watchdog`` is the independent backstop if this loop ever stops."""
-        self._roster_tip_poll = None
+    def _schedule_roster_tip_check(self) -> None:
+        if getattr(self, "_roster_tip_check_job", None) is None:
+            self._roster_tip_check_job = self.after(ROSTER_TIP_CHECK_MS, self._check_roster_tip)
+
+    def _check_roster_tip(self) -> None:
+        """While a tip is up, hide it once the pointer is no longer on its name —
+        a backstop for a <Leave> Tk didn't deliver. It ends with the tip."""
+        self._roster_tip_check_job = None
         if not getattr(self, "_roster_tip_shown", False):
-            return  # genuinely hidden — stop polling until the next show
-        tip = getattr(self, "_roster_tip", None)
-        if tip is None or not tip.winfo_exists():
-            return
-        if time.monotonic() >= getattr(self, "_roster_tip_deadline", 0.0):
-            self._hide_roster_tip()  # absolute cap — never linger past the deadline
             return
         if self._pointer_over_src():
-            self._roster_tip_poll = self.after(120, self._poll_roster_tip)
+            self._schedule_roster_tip_check()
         else:
             self._hide_roster_tip()
 
-    def _roster_tip_watchdog(self) -> None:
-        """Session-long backstop, independent of the per-show poll. Runs every second
-        for the app's whole life, so even if ``_poll_roster_tip`` ever stops while a
-        tip is up (the cause of a tip stranded until the app closes), this reclaims it
-        within ~1 s. Cheap: it does real work only while a tip is actually visible."""
-        try:
-            tip = getattr(self, "_roster_tip", None)
-            if (
-                getattr(self, "_roster_tip_shown", False)
-                and tip is not None
-                and tip.winfo_exists()
-                # Deliberately NOT winfo_viewable(): a just-deiconified override-
-                # redirect window can report not-viewable while plainly on screen,
-                # and gating on it made this backstop weaker than the poll it
-                # exists to back up — the 15 s cap below included. _roster_tip_shown
-                # is our own intent and is the only trustworthy signal here.
-                and (
-                    time.monotonic() >= getattr(self, "_roster_tip_deadline", 0.0)
-                    or not self._pointer_over_src()
-                )
-            ):
-                self._hide_roster_tip()
-        finally:
-            self._roster_tip_watchdog_job = self.after(1000, self._roster_tip_watchdog)
-
     def _hide_roster_tip(self) -> None:
-        self._roster_tip_shown = False  # tells the poll/watchdog it's intentionally gone
-        poll = getattr(self, "_roster_tip_poll", None)
-        if poll is not None:
+        self._roster_tip_shown = False
+        job = getattr(self, "_roster_tip_check_job", None)
+        if job is not None:
             with contextlib.suppress(Exception):
-                self.after_cancel(poll)
-            self._roster_tip_poll = None
-        tip = getattr(self, "_roster_tip", None)
+                self.after_cancel(job)
+            self._roster_tip_check_job = None
         self._roster_tip_canvas_source = None
+        tip = getattr(self, "_roster_tip", None)
         if tip is not None:
             with contextlib.suppress(Exception):
-                tip.withdraw()  # reused next time; never destroyed -> can't be stranded
+                tk.Frame.place_forget(tip)
 
     @staticmethod
     def _canvas_ellipsis(value: object, limit: int) -> str:
@@ -9485,10 +9484,7 @@ class Panel(ctk.CTk):
 
     def _on_close(self) -> None:
         self._cancel_window_resize()
-        watchdog = getattr(self, "_roster_tip_watchdog_job", None)
-        if watchdog is not None:  # stop the session-long roster-tip backstop loop
-            with contextlib.suppress(Exception):
-                self.after_cancel(watchdog)
+        self._hide_roster_tip()  # and its pointer check
         if self._notice_spin_job is not None:  # and the progress marker's timer
             with contextlib.suppress(Exception):
                 self.after_cancel(self._notice_spin_job)
