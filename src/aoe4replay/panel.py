@@ -3062,7 +3062,7 @@ class Panel(ctk.CTk):
         self.dl_tools = ctk.CTkFrame(dl_shell, fg_color="transparent")
         self.dl_tools.pack(fill="x", padx=(30, 40), pady=(6, 2))
         # The same box as the profile search, at the same width (responsive layout).
-        self.dl_search = self._entry(self.dl_tools, "Search player, map or civ", 240)
+        self.dl_search = self._entry(self.dl_tools, "Player, map or civ", 240)
         self.dl_search.pack(side="left")
         self.dl_search.bind("<KeyRelease>", lambda _e: self._dl_search_changed(), add="+")
         self.dl_search_count = ctk.CTkLabel(
@@ -5725,7 +5725,7 @@ class Panel(ctk.CTk):
         top.pack(fill="x", padx=38, pady=(7, 7))
         top.pack_propagate(False)
         self._texture_frame(top)
-        self.c_entry = self._entry(top, "Profile ID or player name", 240)  # see responsive layout
+        self.c_entry = self._entry(top, "Profile ID or name", 240)  # see responsive layout
         self.c_entry.pack(side="left", padx=(23, 0), pady=19)
         self.c_entry.bind("<Return>", lambda _e: self.on_custom_search())
         self.c_search_btn = self._accent_button(
@@ -5784,7 +5784,7 @@ class Panel(ctk.CTk):
         top.pack(fill="x", padx=38, pady=(7, 7))
         top.pack_propagate(False)
         self._texture_frame(top)
-        self.p_entry = self._entry(top, "Profile ID or player name", 240)  # see responsive layout
+        self.p_entry = self._entry(top, "Profile ID or name", 240)  # see responsive layout
         self.p_entry.pack(side="left", padx=(23, 0), pady=19)
         self.p_entry.bind("<Return>", lambda _e: self.on_profile_search())
         self.p_search_btn = self._accent_button(
