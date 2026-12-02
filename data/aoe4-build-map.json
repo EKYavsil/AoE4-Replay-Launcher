@@ -1006,7 +1006,7 @@
     {
         "name": "2026-11-12-live",
         "validFrom": "2026-11-12T17:09:39",
-        "validTo": null,
+        "validTo": "2026-12-01T21:08:36",
         "buildId": "2026-11-12-live",
         "installDir": null,
         "depots": [
@@ -1016,5 +1016,19 @@
             }
         ],
         "version": 12303
+    },
+    {
+        "name": "2026-12-01-live",
+        "validFrom": "2026-12-01T21:08:36",
+        "validTo": null,
+        "buildId": "2026-12-01-live",
+        "installDir": null,
+        "depots": [
+            {
+                "id": "1466861",
+                "manifest": "7769401595889852363"
+            }
+        ],
+        "version": 12388
     }
 ]
