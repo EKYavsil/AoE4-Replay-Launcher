@@ -29,6 +29,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from . import ratelimit
+
 # RFC 8305 "Connection Attempt Delay": how long one attempt gets a head start
 # before the next address is raced. 150 ms sits inside the RFC's 100-250 ms
 # guidance — long enough that a healthy first attempt usually wins on its own,
@@ -205,6 +207,10 @@ def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tupl
     if headers:
         request_headers.update(headers)
 
+    # The game-data servers go through the shared brake (raises RateLimited
+    # while one is paused after a 429); anything else is not braked.
+    brake = ratelimit.host_key(url)
+    ratelimit.acquire(brake)
     last_exc: Exception | None = None
     for _attempt in range(2):
         conn = _pool.acquire(host, port, timeout)
@@ -213,6 +219,7 @@ def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tupl
             resp = conn.getresponse()
             body = resp.read()  # drain fully so the socket can be reused
             status = resp.status
+            ratelimit.report(brake, status, resp.getheader("Retry-After"))
             if resp.will_close:
                 _close(conn)
             else:

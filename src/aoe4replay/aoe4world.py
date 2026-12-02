@@ -11,10 +11,11 @@ Two uses:
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
-import re
+import random
 import time
 import urllib.error
 import urllib.parse
@@ -23,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import nethttp
+from . import nethttp, ratelimit
 
 _API = "https://aoe4world.com/api/v0"
 # Relic's official replay endpoint; availability depends on the perspective
@@ -53,12 +54,6 @@ RATE_LIMIT_MSG = (
     "network for making too many requests (HTTP 429). Please wait a few minutes and "
     "try again."
 )
-
-_GAME_ID_RE = re.compile(r"AgeIV_Replay_(\d+)", re.IGNORECASE)
-# WorldsEdge blob downloads are named ``M_<matchId>_<64-hex-hash>``. The hash holds
-# long digit runs, so the generic trailing-digits fallback would grab a hash
-# fragment instead of the id — match the match id up front.
-_WE_BLOB_RE = re.compile(r"^M_(\d+)_[0-9a-f]{16,}", re.IGNORECASE)
 
 # aoe4world civilization id -> short tag shown in match rows.
 _CIV_ABBREV = {
@@ -117,22 +112,6 @@ def _team_rosters(game: dict) -> list[list[dict]]:
     return rosters
 
 
-def game_id_from_name(name: str) -> int | None:
-    """Extract the aoe4world game id from a replay filename.
-
-    Matches ``AgeIV_Replay_<id>``; the WorldsEdge blob name ``M_<id>_<hash>``; or,
-    for panel downloads like ``nick1_nick2_25-12-01_<id>.rec``, the trailing run of
-    7+ digits (the game id; short date fields never reach that length)."""
-    match = _GAME_ID_RE.search(name)
-    if match:
-        return int(match.group(1))
-    blob = _WE_BLOB_RE.search(name)  # M_<matchId>_<hash> (WorldsEdge download)
-    if blob:
-        return int(blob.group(1))
-    runs = re.findall(r"\d{7,}", name)
-    return int(runs[-1]) if runs else None
-
-
 class Aoe4WorldError(Exception):
     """A request to aoe4world failed (network, rate limit, server, bad JSON) — as
     opposed to a request that succeeded and simply returned no results."""
@@ -145,6 +124,10 @@ class _SourceUnavailable(Exception):
     source is exhausted."""
 
 
+# Waits before the 2nd and 3rd try of a request that failed on the network.
+_RETRY_WAITS = ((0.5, 1.5), (1.5, 3.0))
+
+
 def _get_json(url: str, retries: int = 3, timeout: int = 15, strict: bool = False) -> Any | None:
     """GET and parse JSON, with exponential backoff.
 
@@ -155,9 +138,13 @@ def _get_json(url: str, retries: int = 3, timeout: int = 15, strict: bool = Fals
     the request failed instead of reporting "no results".
     """
     detail = "couldn't reach aoe4world"
+    server_retried = False
     for attempt in range(retries):
         try:
             status, body = nethttp.get(url, timeout=timeout, headers={"User-Agent": _UA})
+        except ratelimit.RateLimited as exc:
+            detail = str(exc)  # paused after a 429: asking again now is the problem
+            break
         except Exception:  # noqa: BLE001 - network/timeout: treat as a soft failure
             detail = "couldn't reach aoe4world (check your connection)"
         else:
@@ -165,15 +152,24 @@ def _get_json(url: str, retries: int = 3, timeout: int = 15, strict: bool = Fals
                 return None  # not found is a real (empty) answer, not a failure
             if status == 429:
                 detail = RATE_LIMIT_MSG
+                break  # never press a server that asked us to slow down
+            if status >= 500:
+                detail = f"aoe4world returned an error (HTTP {status})"
+                if server_retried:
+                    break
+                server_retried = True  # a server hiccup gets one more try
             elif status >= 400:
                 detail = f"aoe4world returned an error (HTTP {status})"
+                break  # the same request would get the same answer
             else:
                 try:
                     return json.loads(body)
                 except ValueError:
                     detail = "couldn't reach aoe4world (unexpected response)"
         if attempt + 1 < retries:
-            time.sleep(1.2 * (2**attempt))
+            # Jittered, so requests that failed together don't retry together.
+            low, high = _RETRY_WAITS[min(attempt, len(_RETRY_WAITS) - 1)]
+            time.sleep(random.uniform(low, high))
     if strict:
         raise Aoe4WorldError(detail)
     return None
@@ -485,7 +481,9 @@ def _opponent_ids(game: dict) -> list[int]:
     return _player_ids(game)[:2]
 
 
-def game_summary(game_id: int, ids: tuple[int, int] | None = None) -> dict | None:
+def game_summary(
+    game_id: int, ids: tuple[int, int] | None = None, *, strict: bool = False
+) -> dict | None:
     """Fetch one game and summarise it (for display of a downloaded replay).
 
     ``ids`` (the profiles the user searched + downloaded for) anchors the summary
@@ -493,8 +491,11 @@ def game_summary(game_id: int, ids: tuple[int, int] | None = None) -> dict | Non
     who the user looked up, not two arbitrary participants. Falls back to two team
     representatives when ``ids`` is absent (e.g. a manually-imported replay). No
     extra request either way — the single game fetch already carries every player.
+
+    ``strict`` raises :class:`Aoe4WorldError` when the request fails, so a caller
+    can tell "try again later" from "aoe4world has no such game" (None).
     """
-    data = _get_json(f"{_API}/games/{game_id}")
+    data = _get_json(f"{_API}/games/{game_id}", strict=strict)
     if not isinstance(data, dict):
         return None
     pair = list(ids) if ids and len(ids) >= 2 else _opponent_ids(data)
@@ -533,24 +534,43 @@ def _save_replay(data: bytes, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
-def _download_via_worldsedge(match_id: int, dest: Path) -> bool:
-    """Primary source. One metadata request lists signed Azure-blob URLs for every
-    available perspective; the replay then downloads straight from blob storage, so
-    only that single small request touches an API host (a different one from the
-    legacy Relic endpoint, with its own rate budget).
+def _preferred_first(entries: list[dict], profile_ids: list[int]) -> list[dict]:
+    """``entries`` reordered so the perspectives of ``profile_ids`` come first, in
+    that order (the searched player, then the opponent, then the rest); entries of
+    anyone else keep the server's order after them.
 
-    - Returns True if a replay was saved.
-    - Returns False if the match definitively has no replay (``NOT_FOUND``) — a
-      delete shows on every source, so this is never second-guessed by the caller.
-    - Raises :class:`_SourceUnavailable` if the list can't be fetched or none of the
-      listed blobs download, so the caller can fall back to the legacy endpoint.
+    A replay holds only the chat its own recorder typed, so this decides whose
+    messages Chat shows."""
+    rank: dict[int, int] = {}
+    for pid in profile_ids:
+        with contextlib.suppress(TypeError, ValueError):
+            rank.setdefault(int(pid), len(rank))
+
+    def key(entry: dict) -> int:
+        try:
+            return rank.get(int(entry.get("profile_id")), len(rank))
+        except (TypeError, ValueError):
+            return len(rank)
+
+    return sorted(entries, key=key)  # stable: ties keep the listed order
+
+
+def _worldsedge_entries(match_id: int) -> list[dict] | None:
+    """The replay perspectives WorldsEdge lists for a match: one ``{profile_id,
+    url, ...}`` per player who kept a replay, in the server's order. One request.
+
+    - Returns None if the match definitively has no replay (``NOT_FOUND``).
+    - Raises :class:`_SourceUnavailable` if the list can't be fetched or read.
     """
     url = _WORLDSEDGE_REPLAYS.format(match_id=match_id)
-    print(f"[replay {match_id}] primary: WorldsEdge list -> {url}")
+    print(f"[replay {match_id}] WorldsEdge list -> {url}")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _UA})  # noqa: S310
-        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+        with ratelimit.urlopen(req, timeout=30) as resp:
             payload = resp.read()
+    except ratelimit.RateLimited as exc:
+        # Paused after a 429: for a download the Relic fallback may still serve.
+        raise _SourceUnavailable(str(exc)) from exc
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise _SourceUnavailable(RATE_LIMIT_MSG) from exc
@@ -566,20 +586,63 @@ def _download_via_worldsedge(match_id: int, dest: Path) -> bool:
     files = meta.get("replayFiles") if isinstance(meta, dict) else None
     if code == _WE_NOT_FOUND:
         print(f"[replay {match_id}] WorldsEdge: no replay available (deleted).")
-        return False  # definitive: the match has no replay (deleted / never existed)
+        return None  # definitive: the match has no replay (deleted / never existed)
     if code != _WE_SUCCESS or not isinstance(files, list) or not files:
         raise _SourceUnavailable(f"unexpected replay list response (code {code})")
-
     # datatype 0 is the real replay (one entry per perspective that kept one); other
-    # datatypes are auxiliary files. Try each real one in listed order, first valid
-    # wins. The list only contains perspectives that actually have a replay, so this
-    # usually succeeds on the first URL — no blind probing of empty perspectives.
-    real = [
+    # datatypes are auxiliary files.
+    return [
         f for f in files
         if isinstance(f, dict) and f.get("datatype") == _WE_REPLAY_DATATYPE and f.get("url")
     ]
+
+
+def replay_perspectives(match_id: int) -> list[dict]:
+    """Every downloadable perspective of a match, ``{"profile_id", "url", ...}``,
+    from one WorldsEdge request. Empty if the match has no replay. Raises
+    RuntimeError (with the rate-limit note when that is the cause) if the list
+    service can't be used; there is deliberately no per-perspective fallback on
+    the rate-limited Relic host here."""
+    try:
+        return _worldsedge_entries(match_id) or []
+    except _SourceUnavailable as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def fetch_perspective(url: str) -> bytes:
+    """One perspective's replay bytes (as served, usually gzip) from its blob URL.
+    Raises urllib errors as they come, and ValueError if it isn't a replay."""
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})  # noqa: S310
+    with ratelimit.urlopen(req, timeout=120) as resp:
+        data = resp.read()
+    if not _is_replay(data):
+        raise ValueError("the downloaded file is not an AoE4 replay")
+    return data
+
+
+def _download_via_worldsedge(
+    match_id: int, dest: Path, profile_ids: list[int] | None = None
+) -> bool:
+    """Primary source. One metadata request lists signed Azure-blob URLs for every
+    available perspective; the replay then downloads straight from blob storage, so
+    only that single small request touches an API host (a different one from the
+    legacy Relic endpoint, with its own rate budget).
+
+    - Returns True if a replay was saved.
+    - Returns False if the match definitively has no replay (``NOT_FOUND``) — a
+      delete shows on every source, so this is never second-guessed by the caller.
+    - Raises :class:`_SourceUnavailable` if the list can't be fetched or none of the
+      listed blobs download, so the caller can fall back to the legacy endpoint.
+    """
+    real = _worldsedge_entries(match_id)
+    if real is None:
+        return False
+    # Try each perspective, the searched player's first (see _preferred_first);
+    # first valid wins. The list only contains perspectives that actually have a
+    # replay, so this usually succeeds on the first URL.
     if not real:
         raise _SourceUnavailable("replay list had no downloadable replay")
+    real = _preferred_first(real, profile_ids or [])
     print(f"[replay {match_id}] WorldsEdge: {len(real)} perspective(s) available.")
     last_error: Exception | None = None
     for entry in real:
@@ -588,7 +651,7 @@ def _download_via_worldsedge(match_id: int, dest: Path) -> bool:
         print(f"[replay {match_id}] GET blob (profile {pid}) -> {blob.split('?', 1)[0]}")
         try:
             req = urllib.request.Request(blob, headers={"User-Agent": _UA})  # noqa: S310
-            with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
+            with ratelimit.urlopen(req, timeout=120) as resp:
                 data = resp.read()
         except Exception as exc:  # noqa: BLE001 - one blob (expired/hiccup) -> try the next
             last_error = exc
@@ -622,8 +685,10 @@ def _download_via_relic(match_id: int, profile_ids: list[int], dest: Path) -> bo
         print(f"[replay {match_id}] fallback: Relic GET -> {url}")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _UA})  # noqa: S310
-            with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
+            with ratelimit.urlopen(req, timeout=60) as resp:
                 data = resp.read()
+        except ratelimit.RateLimited as exc:  # paused after a 429: ask no more ids
+            raise _SourceUnavailable(str(exc)) from exc
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 410):  # this id genuinely has no replay
                 continue
@@ -660,7 +725,7 @@ def download_replay(match_id: int, profile_ids: list[int], dest: Path) -> bool:
     """
     dest = Path(dest)
     try:
-        return _download_via_worldsedge(match_id, dest)
+        return _download_via_worldsedge(match_id, dest, profile_ids)
     except _SourceUnavailable as primary_exc:
         # Primary is unavailable (not a delete) -> probe perspectives on the legacy API.
         print(f"[replay {match_id}] WorldsEdge unavailable ({primary_exc}); falling back to Relic.")
@@ -670,5 +735,6 @@ def download_replay(match_id: int, profile_ids: list[int], dest: Path) -> bool:
             # Every source is exhausted (both rate-limited, or offline). Prefer the
             # actionable rate-limit note if either source hit it.
             reasons = (str(primary_exc), str(fallback_exc))
-            message = RATE_LIMIT_MSG if RATE_LIMIT_MSG in reasons else str(fallback_exc)
+            limited = [r for r in reasons if "HTTP 429" in r]
+            message = limited[-1] if limited else str(fallback_exc)
             raise RuntimeError(message) from fallback_exc

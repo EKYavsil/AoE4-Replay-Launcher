@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 
-from . import nethttp
+from . import nethttp, ratelimit
 
 _UA = "aoe4-replay-launcher"
 _TIMEOUT = 20.0
@@ -42,6 +42,7 @@ _TIMEOUT = 20.0
 _COMMUNITY = "https://aoe-api.worldsedgelink.com/community/leaderboard"
 _RECENT_HISTORY = _COMMUNITY + "/getRecentMatchHistory?title=age4&profile_ids=[{profile_id}]"
 _LEADERBOARDS = _COMMUNITY + "/getAvailableLeaderboards?title=age4"
+_MATCH_BY_ID = _COMMUNITY + "/getMatchHistory?title=age4&matchIDs=[{match_id}]"
 # matchtype 0 is "Custom" — named as such by getAvailableLeaderboards itself.
 _CUSTOM_MATCH_TYPE = 0
 
@@ -92,6 +93,16 @@ _RACE_ABBREV = {
 _races_cache: dict[int, str] | None = None
 
 
+def _download_order(mine: int | None, opponent: int | None, lobby: list) -> list[int]:
+    """Profile ids with the searched player first, the opponent next, then the
+    rest of the lobby in its own order; no blanks, no repeats."""
+    order: list[int] = []
+    for pid in (mine, opponent, *lobby):
+        if pid and pid not in order:
+            order.append(pid)
+    return order
+
+
 def _get_json(url: str) -> dict | None:
     status, body = nethttp.get(url, timeout=_TIMEOUT, headers={"User-Agent": _UA})
     if status != 200 or not body:
@@ -113,7 +124,7 @@ def _post_json(endpoint: str, payload: dict) -> dict:
             "User-Agent": _UA,
         },
     )
-    with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:
+    with ratelimit.urlopen(request, timeout=_TIMEOUT) as response:
         body = response.read()
     parsed = json.loads(body) if body else {}
     return parsed if isinstance(parsed, dict) else {}
@@ -210,7 +221,12 @@ def _row(
         "winner": winner,
         "_id1": (mine or {}).get("_pid") or 0,
         "_id2": opponent_id,
-        "_all_ids": [p["_pid"] for p in lobby if p.get("_pid")],
+        # The searched player, then the opponent, then the rest of the lobby: the
+        # download tries perspectives in this order, and a replay holds only the
+        # chat its own recorder typed.
+        "_all_ids": _download_order(
+            (mine or {}).get("_pid"), opponent_id, [p.get("_pid") for p in lobby]
+        ),
         "_lobby": lobby,
         "_replay_available": replay,
         # Draw "?"-style markers rather than a silent gap where a civ icon or an
@@ -220,6 +236,97 @@ def _row(
 
 
 # --- primary: the community match API ----------------------------------------
+
+
+def _aliases(data: dict) -> dict[int, str]:
+    from . import modnames  # local import: modnames owns the options blob
+
+    aliases: dict[int, str] = {}
+    for profile in modnames._dicts(data.get("profiles")):
+        with contextlib.suppress(TypeError, ValueError):
+            aliases[int(profile.get("profile_id") or 0)] = str(profile.get("alias") or "")
+    return aliases
+
+
+def _match_row(match: dict, aliases: dict[int, str], profile_id: int | None) -> dict:
+    """One community-API match as a display row, seen from ``profile_id`` (the
+    first player listed when that profile isn't in the match)."""
+    from . import modnames  # local import: modnames owns the options blob
+
+    options = modnames.decode_options(match.get("options")) or {}
+    members = modnames._dicts(match.get("matchhistorymember"))
+    lobby = []
+    for member in members:
+        with contextlib.suppress(TypeError, ValueError):
+            pid = int(member.get("profile_id") or 0)
+            lobby.append(
+                {
+                    "_pid": pid,
+                    "name": aliases.get(pid) or str(pid),
+                    "civ": _civ_abbrev_for(member.get("civilization_id")),
+                    "_won": member.get("outcome") == 1,
+                }
+            )
+    mine = next((p for p in lobby if p["_pid"] == profile_id), None)
+    if mine is None and profile_id is None and lobby:
+        mine = lobby[0]
+    others = [p for p in lobby if p is not mine]
+    replay_ids = {u.get("profile_id") for u in modnames._dicts(match.get("matchurls"))}
+    started = _utc(match.get("startgametime"))
+    finished = _utc(match.get("completiontime"))
+    duration = int((finished - started).total_seconds()) if started and finished else 0
+    row = _row(
+        game_id=int(match.get("id") or 0),
+        mine=mine,
+        theirs=others[0] if others else None,
+        lobby=lobby,
+        # localizedMapName is the display spelling ("Lipany"); mapName is
+        # the id ("lipany"). Either beats the official API's silence.
+        map_name=str(options.get("localizedMapName") or options.get("mapName") or ""),
+        duration=duration,
+        started_at=started,
+        won=mine["_won"] if mine is not None else None,
+        replay=bool(replay_ids) if replay_ids else True,
+    )
+    if match.get("matchtype_id") != _CUSTOM_MATCH_TYPE:
+        row["kind"] = "match"  # not a custom lobby; the row names no ladder
+    return row
+
+
+class MatchLookupError(RuntimeError):
+    """The community API could not be asked (not: it doesn't know the match)."""
+
+
+def match_summary(match_id: int, profile_id: int | None = None) -> dict | None:
+    """One match's details by its id, from the community API — for a replay
+    aoe4world doesn't know (custom games). One request.
+
+    ``profile_id`` is whose side the row is seen from (the replay's recorder).
+    Returns None when the service has no such match, and raises
+    MatchLookupError (or ratelimit.RateLimited) when it couldn't be asked."""
+    status, body = nethttp.get(
+        _MATCH_BY_ID.format(match_id=int(match_id)), timeout=_TIMEOUT,
+        headers={"User-Agent": _UA},
+    )
+    if status != 200:
+        raise MatchLookupError(f"match history request failed (HTTP {status})")
+    try:
+        data = json.loads(body)
+    except ValueError as exc:
+        raise MatchLookupError("match history response was not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise MatchLookupError("match history response was not an object")
+    from . import modnames  # local import: modnames owns the list helper
+
+    match = next(
+        (m for m in modnames._dicts(data.get("matchHistory"))
+         if str(m.get("id")) == str(match_id)),
+        None,
+    )
+    if match is None:
+        return None
+    row = _match_row(match, _aliases(data), profile_id)
+    return row if row["game_id"] and row["_lobby"] else None
 
 
 def _community_games(profile_id: int) -> list[dict] | None:
@@ -233,50 +340,13 @@ def _community_games(profile_id: int) -> list[dict] | None:
     data = _get_json(_RECENT_HISTORY.format(profile_id=int(profile_id)))
     if not data or "matchHistoryStats" not in data:
         return None
-    aliases: dict[int, str] = {}
-    for profile in modnames._dicts(data.get("profiles")):
-        with contextlib.suppress(TypeError, ValueError):
-            aliases[int(profile.get("profile_id") or 0)] = str(profile.get("alias") or "")
+    aliases = _aliases(data)
 
     rows: list[dict] = []
     for match in modnames._dicts(data.get("matchHistoryStats")):
         if match.get("matchtype_id") != _CUSTOM_MATCH_TYPE:
             continue
-        options = modnames.decode_options(match.get("options")) or {}
-        members = modnames._dicts(match.get("matchhistorymember"))
-        lobby = []
-        for member in members:
-            with contextlib.suppress(TypeError, ValueError):
-                pid = int(member.get("profile_id") or 0)
-                lobby.append(
-                    {
-                        "_pid": pid,
-                        "name": aliases.get(pid) or str(pid),
-                        "civ": _civ_abbrev_for(member.get("civilization_id")),
-                        "_won": member.get("outcome") == 1,
-                    }
-                )
-        mine = next((p for p in lobby if p["_pid"] == int(profile_id)), None)
-        others = [p for p in lobby if p is not mine]
-        replay_ids = {u.get("profile_id") for u in modnames._dicts(match.get("matchurls"))}
-        started = _utc(match.get("startgametime"))
-        finished = _utc(match.get("completiontime"))
-        duration = int((finished - started).total_seconds()) if started and finished else 0
-        rows.append(
-            _row(
-                game_id=int(match.get("id") or 0),
-                mine=mine,
-                theirs=others[0] if others else None,
-                lobby=lobby,
-                # localizedMapName is the display spelling ("Lipany"); mapName is
-                # the id ("lipany"). Either beats the official API's silence.
-                map_name=str(options.get("localizedMapName") or options.get("mapName") or ""),
-                duration=duration,
-                started_at=started,
-                won=mine["_won"] if mine is not None else None,
-                replay=bool(replay_ids) if replay_ids else True,
-            )
-        )
+        rows.append(_match_row(match, aliases, int(profile_id)))
     return [row for row in rows if row["game_id"]]
 
 

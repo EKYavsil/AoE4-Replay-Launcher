@@ -97,12 +97,16 @@ from . import (  # noqa: E402
     buildcache,
     config,
     customgames,
+    fullchat,
     launch,
     modnames,
     nethttp,
     progress,
+    ratelimit,
     replay,
+    replaychat,
     replaymods,
+    replaysearch,
     service,
     steamqr,
 )
@@ -156,7 +160,20 @@ ASSET_DIR = Path(__file__).with_name("assets")
 RESULT_COLUMN_WEIGHTS = (16, 10, 12, 9)
 RESULT_COLUMN_WIDTH = 120.0
 RESULT_ACTION_FRACTION = 0.12
-RESULT_ACTION_MIN_WIDTH = 156.0
+# ACTION holds Download (144) and Chat side by side, with a little air around them.
+CHAT_SMALL_FACE_WIDTH = 104
+ROW_ACTION_GAP = 8
+ROW_ACTIONS_WIDTH = 144 + ROW_ACTION_GAP + CHAT_SMALL_FACE_WIDTH
+RESULT_ACTION_MIN_WIDTH = ROW_ACTIONS_WIDTH + 12.0
+# While the divider is dragged, the panes follow once the mouse rests this long.
+SPLIT_SETTLE_MS = 200
+INFO_PARALLEL = 8          # downloaded replays' detail requests at once
+INFO_RETRY_SECONDS = 600   # a failed detail request is asked again after this
+MATCH_SERVICE_PARALLEL = 1  # WorldsEdge detail requests at once (it 429s sooner)
+CHAT_MODAL_WIDTH = 600
+CHAT_MODAL_MAX_HEIGHT = 420
+CHAT_MODAL_KEY = "#000a16"  # see-through colour behind the rounded corners
+CHAT_OTHER_SIDE = "#9fc3e6"  # the opposing side's names in the chat modal
 RESULT_CONTENT_LEFT = 6.0
 RESULT_CONTENT_RIGHT = 26.0
 WINDOW_RESIZE_DRAG_THRESHOLD = 7
@@ -505,6 +522,7 @@ class IconEntry(ctk.CTkFrame):
         width: int,
         font: ctk.CTkFont,
         icon: ctk.CTkImage | None,
+        live_placeholder: bool = False,
     ) -> None:
         super().__init__(
             master,
@@ -527,7 +545,9 @@ class IconEntry(ctk.CTkFrame):
         self.icon_label.pack(side="left", padx=(7, 0), fill="y")
         self.entry = ctk.CTkEntry(
             self,
-            placeholder_text=placeholder,
+            # CTk shows its placeholder only while the box is unfocused; a live
+            # one is drawn by the hint label below instead.
+            placeholder_text=None if live_placeholder else placeholder,
             height=44,
             font=font,
             fg_color="#03101c",
@@ -537,15 +557,40 @@ class IconEntry(ctk.CTkFrame):
             corner_radius=0,
         )
         self.entry.pack(side="left", fill="both", expand=True, padx=(0, 7), pady=2)
+        self._hint: ctk.CTkLabel | None = None
+        if live_placeholder:
+            # Shown whenever the box is empty, focused or not, so clearing it
+            # brings the hint straight back. It sits on the inner text field a
+            # few pixels right of where the blinking cursor stands, so the
+            # cursor stays visible; a click on it is a click in the box.
+            self._hint = ctk.CTkLabel(
+                self, text=placeholder, font=font, text_color=MUTED,
+                fg_color="#03101c", anchor="w",
+            )
+            self._hint.bind("<Button-1>", lambda _e: self.entry.focus_set())
+            for sequence in ("<KeyRelease>", "<FocusIn>", "<FocusOut>"):
+                self.entry.bind(sequence, lambda _e: self._sync_hint(), add="+")
+            self._sync_hint()
+
+    def _sync_hint(self) -> None:
+        if self._hint is None:
+            return
+        if self.entry.get():
+            self._hint.place_forget()
+        else:
+            text_field = getattr(self.entry, "_entry", self.entry)  # CTk's inner tk.Entry
+            self._hint.place(in_=text_field, x=4, rely=0.5, anchor="w")
 
     def get(self) -> str:
         return self.entry.get()
 
     def delete(self, first, last=None) -> None:
         self.entry.delete(first, last)
+        self._sync_hint()
 
     def insert(self, index, string) -> None:
         self.entry.insert(index, string)
+        self._sync_hint()
 
     def bind(self, sequence=None, command=None, add=None):
         if hasattr(self, "entry"):
@@ -1006,6 +1051,8 @@ class Panel(ctk.CTk):
     def __init__(self, cfg: Config) -> None:
         super().__init__()
         self.cfg = cfg
+        # 429 pauses outlive a restart (see ratelimit); a stale one is dropped here.
+        ratelimit.configure(cfg.project_root / "data" / "rate-limits.json")
         self.title("AoE4 Replay Launcher")
         self._custom_chrome = sys.platform == "win32"
         self._window_maximized = False
@@ -1070,7 +1117,21 @@ class Panel(ctk.CTk):
         self._dl_buttons: list[object] = []  # live CTk/canvas Download controllers
         self._canvas_download_states: dict[int, str] = {}
         self._info_fetching: set[int] = set()
+        # "Don't show again" on the paused-match notice: for this run only.
+        self._pause_notice_hidden = False
+        self._dl_view: list[Path] = []  # the downloaded replays the search lets through
+        self._dl_search_job: str | None = None
+        # Details aoe4world couldn't give: game id -> monotonic time to ask again
+        # (inf for "no such game"). Without it every list refresh asked again.
+        self._info_failed: dict[int, float] = {}
+        # At most this many detail requests at once (a page can need 50).
+        self._info_slots = threading.BoundedSemaphore(INFO_PARALLEL)
+        # The match-service fallback for games aoe4world doesn't know: one at a time.
+        self._match_service_slots = threading.BoundedSemaphore(MATCH_SERVICE_PARALLEL)
         self._stamp_cache: dict[tuple, datetime] = {}  # (path, mtime, size) -> replay time
+        self._match_id_cache: dict[tuple, int | None] = {}  # (path, mtime, size) -> match id
+        # Match id -> its replay in the downloads folder, rebuilt on every refresh.
+        self._downloaded_ids: dict[int, Path] = {}
         self._info_cache: dict[int, dict] = self._load_match_info()  # persisted across runs
         # scrolling any list dismisses an open roster tooltip — a prime way it could
         # otherwise be stranded (a canvas scroll doesn't fire <Leave> on the moved name)
@@ -1085,7 +1146,11 @@ class Panel(ctk.CTk):
         self._country_sources: dict[str, Image.Image] = {}
         self._country_images: dict[str, ctk.CTkImage] = {}
         self._country_failures: set[str] = set()
-        self._suggest_token = 0  # bumped per name search; guards the async flag refresh
+        # Bumped per name search, one count per list (each tab its own): a newer
+        # search supersedes an older one in the same tab only. A single shared
+        # count let a search in one tab drop another tab's results, leaving that
+        # tab "Searching…" with Search disabled for good.
+        self._suggest_tokens: dict[int, int] = {}
         self._info_window: ctk.CTkToplevel | None = None
         self._active_tab = "Profile games"
         self._hover_armed_at = 0.0  # no tip may open before this monotonic time
@@ -2418,6 +2483,8 @@ class Panel(ctk.CTk):
         action_width = sizes["profile_action"]
         if initial_layout or previous_signature[2] != profile_control_width:
             self.p_entry.configure(width=profile_width)
+            # The downloaded-replays search matches the profile box's width.
+            self.dl_search.configure(width=profile_width)
         if initial_layout or previous_signature[3] != h2h_entry_width:
             self.entry1.configure(width=sizes["h2h_entry"])
             self.entry2.configure(width=sizes["h2h_entry"])
@@ -2986,6 +3053,18 @@ class Panel(ctk.CTk):
             side="left", fill="x", expand=True, padx=(0, 12), pady=14
         )
 
+        # The search box over the list (local only; see replaysearch).
+        self.dl_tools = ctk.CTkFrame(dl_shell, fg_color="transparent")
+        self.dl_tools.pack(fill="x", padx=(30, 40), pady=(6, 2))
+        self.dl_search = self._entry(  # width follows the profile box (responsive layout)
+            self.dl_tools, "Search player, map or civ", 240, live_placeholder=True
+        )
+        self.dl_search.pack(side="left")
+        self.dl_search.bind("<KeyRelease>", lambda _e: self._dl_search_changed(), add="+")
+        self.dl_search_count = ctk.CTkLabel(
+            self.dl_tools, text="", text_color=MUTED, font=self.font_meta
+        )
+        self.dl_search_count.pack(side="right")
         self.downloads = VirtualListCanvas(
             dl_shell,
             self,
@@ -3064,7 +3143,80 @@ class Panel(ctk.CTk):
             return
         self._split_dragging = True
         self._grip_drag_offset = event.y - self._grip_target_y
+        self._split_preview_y = self._grip_target_y
+        self._show_split_ghost(self._split_preview_y)
         self.reference_canvas.configure(cursor="sb_v_double_arrow")
+
+    def _show_split_ghost(self, y: int) -> None:
+        """A thin gold line where the divider will land. While dragging only this
+        moves: resizing both panes on every mouse move re-laid-out everything in
+        them (tabs, textures, list rows) dozens of times a second, which made the
+        drag stutter. The panes take the new split once, on release.
+
+        On Windows the line is its own tiny borderless window. A widget moved
+        over the panes left gold trails on a fast drag: the panes repaint the
+        strip it uncovers only when no mouse moves are waiting, and while
+        dragging there always are. A separate window is composed by Windows,
+        which puts back what was under it with no repaint; it never takes focus
+        and lets the mouse through."""
+        canvas = self.reference_canvas
+        width = max(1, canvas.winfo_width() - 48)
+        hwnd = self._split_ghost_hwnd() if sys.platform == "win32" else 0
+        if hwnd:
+            set_window_pos = ctypes.windll.user32.SetWindowPos
+            set_window_pos.argtypes = (
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+            )
+            set_window_pos(
+                ctypes.c_void_p(hwnd), ctypes.c_void_p(0),  # HWND_TOP
+                canvas.winfo_rootx() + 24, canvas.winfo_rooty() + y - 1, width, 2,
+                0x0010 | 0x0040,  # SWP_NOACTIVATE | SWP_SHOWWINDOW
+            )
+            return
+        ghost = getattr(self, "_split_ghost", None)  # elsewhere: a widget over the panes
+        if ghost is None:
+            ghost = self._split_ghost = tk.Frame(
+                canvas, bg=GOLD_BRIGHT, height=2, bd=0, highlightthickness=0,
+            )
+        ghost.place(x=24, y=y - 1, width=width, height=2)
+        ghost.lift()
+
+    def _split_ghost_hwnd(self) -> int:
+        """The preview line's own window, made once; 0 if it can't be made."""
+        hwnd = getattr(self, "_split_ghost_window_hwnd", None)
+        if hwnd is not None:
+            return hwnd
+        hwnd = 0
+        with contextlib.suppress(Exception):
+            window = tk.Toplevel(self)
+            window.withdraw()
+            window.overrideredirect(True)
+            window.configure(bg=GOLD_BRIGHT)
+            window.transient(self)  # stays above the launcher
+            window.update_idletasks()
+            user32 = ctypes.windll.user32
+            inner = int(window.winfo_id())
+            hwnd = int(user32.GetParent(ctypes.c_void_p(inner))) or inner
+            ex_style = int(user32.GetWindowLongW(ctypes.c_void_p(hwnd), -20))
+            # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            user32.SetWindowLongW(
+                ctypes.c_void_p(hwnd), -20, ex_style | 0x08000000 | 0x80 | 0x20 | 0x80000
+            )
+            # Layered windows draw only once given an opacity: fully opaque.
+            user32.SetLayeredWindowAttributes(ctypes.c_void_p(hwnd), 0, 255, 0x2)
+            self._split_ghost_toplevel = window
+        self._split_ghost_window_hwnd = hwnd
+        return hwnd
+
+    def _hide_split_ghost(self) -> None:
+        hwnd = getattr(self, "_split_ghost_window_hwnd", 0)
+        if hwnd:
+            with contextlib.suppress(Exception):
+                ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 0)  # SW_HIDE
+        ghost = getattr(self, "_split_ghost", None)
+        if ghost is not None:
+            ghost.place_forget()
 
     def _over_split_grip(self, x: int, y: int) -> bool:
         """Return whether canvas-local coordinates touch the compact grip."""
@@ -3089,6 +3241,9 @@ class Panel(ctk.CTk):
         if not getattr(self, "_split_dragging", False):
             return
         self._split_dragging = False
+        self._cancel_split_settle()
+        self._hide_split_ghost()
+        self._grip_target_y = getattr(self, "_split_preview_y", self._grip_target_y)
         height = max(1, self.reference_canvas.winfo_height())
         self._split_ratio = self._grip_target_y / height
         self.reference_canvas.configure(cursor="arrow")
@@ -3105,10 +3260,29 @@ class Panel(ctk.CTk):
             return
         height = self.reference_canvas.winfo_height()
         y = event.y - self._grip_drag_offset
-        self._grip_target_y = max(
+        self._split_preview_y = max(
             self._split_min_main_height,
             min(y, height - self._split_min_download_height),
         )
+        self._show_split_ghost(self._split_preview_y)
+        # The panes follow once the mouse rests a moment (or on release): every
+        # move restarts the wait, so a fast drag never lays them out mid-way.
+        self._cancel_split_settle()
+        self._split_settle_job = self.after(SPLIT_SETTLE_MS, self._settle_split_preview)
+
+    def _cancel_split_settle(self) -> None:
+        job = getattr(self, "_split_settle_job", None)
+        if job is not None:
+            with contextlib.suppress(tk.TclError):
+                self.after_cancel(job)
+        self._split_settle_job = None
+
+    def _settle_split_preview(self) -> None:
+        """The mouse stopped while dragging: lay the panes out at the line."""
+        self._split_settle_job = None
+        if not getattr(self, "_split_dragging", False):
+            return
+        self._grip_target_y = self._split_preview_y
         self._layout_reference_canvas()
 
     def _finish_grip_drag(self, _event: tk.Event) -> None:
@@ -4261,6 +4435,436 @@ class Panel(ctk.CTk):
     def _info(self, title: str, message: str) -> None:
         self._modal(title, message, buttons=[("OK", True)])
 
+    # ---- replay chat ------------------------------------------------------
+
+    def _show_chat(self, path: Path, summary: dict | None) -> None:
+        """Read a replay's chat off the UI thread, then show it in a modal. A full
+        chat loaded earlier for the match is shown instead, with no download."""
+        game_id = int((summary or {}).get("game_id") or 0) or self._replay_game_id(path)
+        downloads_dir = self.cfg.downloads_dir
+
+        def worker() -> None:
+            try:
+                log = replaychat.read_chat_log(path)
+            except Exception as exc:  # noqa: BLE001 - any unreadable file reads as "no chat"
+                detail = str(exc)
+                self.after(0, lambda: self._error(
+                    "Chat unavailable",
+                    f"The chat in this replay couldn't be read.\n\n{detail}",
+                ))
+                return
+            full = fullchat.cached(downloads_dir, game_id) if game_id else None
+            self.after(0, lambda: self._chat_modal(log, summary, game_id=game_id, full=full))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _chat_side_colors(summary: dict | None) -> dict[int, str]:
+        """Sender profile id -> name colour: the searched side in gold, the
+        other side in a cool tone, so who said what reads at a glance."""
+        summary = summary or {}
+        colors: dict[int, str] = {}
+        for team, key, color in (
+            ("team1", "_id1", GOLD_BRIGHT), ("team2", "_id2", CHAT_OTHER_SIDE),
+        ):
+            players = [p.get("_pid") for p in summary.get(team) or []] or [summary.get(key)]
+            for pid in players:
+                with contextlib.suppress(TypeError, ValueError):
+                    colors[int(pid)] = color
+        return colors
+
+    @staticmethod
+    def _chat_result_colors(summary: dict | None) -> tuple[str, str]:
+        """Name colours for the two sides in the header: green for the side
+        that won, red for the side that lost, plain when the result is unknown."""
+        summary = summary or {}
+        winner = summary.get("winner")
+        if winner is None:
+            return TEXT, TEXT
+        first = GREEN if winner == summary.get("_id1") else LOSS
+        second = GREEN if winner == summary.get("_id2") else LOSS
+        return first, second
+
+    @staticmethod
+    def _chat_transcript(messages: list[replaychat.ChatMessage]) -> str:
+        """The chat as plain text for the clipboard, one ``[mm:ss] name: text`` a line."""
+        return "\n".join(f"[{m.clock}] {m.name}: {m.text}" for m in messages)
+
+    @staticmethod
+    def _chat_recorder_name(log: replaychat.ChatLog, summary: dict | None) -> str | None:
+        """Name of the player who recorded the replay: from the match's rosters,
+        else from their own messages; None when neither says."""
+        pid = log.recorder_id
+        if pid is None:
+            return None
+        summary = summary or {}
+        for team in ("team1", "team2"):
+            for player in summary.get(team) or []:
+                if player.get("_pid") == pid and player.get("name"):
+                    return str(player["name"])
+        for key, name in (("_id1", "name1"), ("_id2", "name2")):
+            if summary.get(key) == pid and summary.get(name):
+                return str(summary[name])
+        return next((m.name for m in log.messages if m.sender_id == pid), None)
+
+    @staticmethod
+    def _chat_note(
+        recorder: str | None,
+        full: fullchat.FullChat | None,
+        *,
+        loading: tuple[int, int] | None = None,
+        error: str | None = None,
+    ) -> str:
+        """The line under the match row: what the list holds, or is missing.
+
+        A single replay holds only its recorder's lines, so until the other
+        players' replays are in, the note says whose messages are showing."""
+        whose = f"{recorder}'s" if recorder else "the recording player's"
+        if loading is not None:
+            done, total = loading
+            step = f" {done}/{total}" if total else ""
+            return f"Loading the chat…{step}"
+        if error is not None:
+            return f"Only {whose} messages are shown: {error}"
+        if full is None:
+            return (
+                f"Only {whose} messages: a replay keeps just the chat of the player "
+                "who recorded it."
+            )
+        gone = len(full.missing) + len(full.failed)
+        if not gone:
+            return ""
+        if full.rate_limited:
+            why = "the replay service is busy; open the chat again in a few minutes"
+        elif full.failed:
+            why = "some downloads failed; open the chat again to retry"
+        else:
+            why = "their replays are no longer available"
+        players = "player's" if gone == 1 else "players'"
+        return f"{gone} {players} messages are missing: {why}."
+
+    def _chat_modal(
+        self,
+        log: replaychat.ChatLog,
+        summary: dict | None,
+        *,
+        game_id: int | None = None,
+        full: fullchat.FullChat | None = None,
+    ) -> None:
+        self._close_chat_window()
+        win = ctk.CTkToplevel(self)
+        self._chat_window = win
+        win.title("Match chat")
+        self._apply_icon_to_window(win)
+        # A borderless popover with rounded corners: the window itself is the
+        # see-through key colour, and the rounded shell is drawn on top of it.
+        win.overrideredirect(True)
+        win.resizable(False, False)
+        win.configure(fg_color=CHAT_MODAL_KEY)
+        with contextlib.suppress(tk.TclError):
+            win.attributes("-transparentcolor", CHAT_MODAL_KEY)
+        win.transient(self)
+        # Set when the window goes. A full-chat load that hasn't started yet is
+        # then dropped; one already running finishes and saves its result, so
+        # a window closed by mistake costs no second download when reopened.
+        closed = threading.Event()
+        state = {"messages": full.messages if full else log.messages}
+
+        surface = theme.PANEL_ALT
+        shell = ctk.CTkFrame(
+            win, fg_color=surface, bg_color=CHAT_MODAL_KEY, border_color=GOLD_DARK,
+            border_width=1, corner_radius=14,
+        )
+        shell.pack(fill="both", expand=True)
+
+        def close(_event=None) -> None:
+            closed.set()
+            if getattr(self, "_chat_window", None) is win:
+                self._chat_window = None
+                self._chat_close = None
+            with contextlib.suppress(tk.TclError):
+                win.destroy()
+            # The chat took keyboard focus with focus_force, and Windows does not
+            # hand it back to the frameless launcher when the chat goes: fields
+            # would look focused but get no keys. Give it back explicitly, to the
+            # widget the click just landed on (a field), else the last one used.
+            self.after_idle(self._return_focus_to_launcher)
+
+        self._chat_close = close
+
+        # Title row: icon + MATCH CHAT, and a close cross on the right.
+        recorder = self._chat_recorder_name(log, summary)
+        auto_load = bool(game_id) and full is None
+        # While loading, the list area says so; the note is for what is shown.
+        note_text = "" if auto_load else self._chat_note(recorder, full)
+        header = ctk.CTkFrame(shell, fg_color="transparent")
+        header.pack(fill="x", padx=28, pady=(22, 0))
+        ctk.CTkLabel(
+            header, text="", image=self._asset_image("theme/icon-chat.png", (24, 24)),
+        ).pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(
+            header, text="MATCH CHAT", text_color=GOLD_BRIGHT,
+            font=theme.font(20, weight="bold", family=theme.FONT_DISPLAY),
+        ).pack(side="left")
+        close_icon = self._asset_image("theme/icon-close.png", (18, 18))
+        close_hover = self._hover_asset_image("theme/icon-close.png", (18, 18)) or close_icon
+        close_btn = ctk.CTkLabel(header, text="", image=close_icon, cursor="hand2")
+        close_btn.pack(side="right")
+        close_btn.bind("<Button-1>", close)
+        close_btn.bind("<Enter>", lambda _e: close_btn.configure(image=close_hover))
+        close_btn.bind("<Leave>", lambda _e: close_btn.configure(image=close_icon))
+
+        # Match row: who played (coloured by result) on the left; map and the
+        # replay's own length (same clock as the chat) on the right.
+        info = ctk.CTkFrame(shell, fg_color="transparent")
+        info.pack(fill="x", padx=28, pady=(14, 0))
+        if summary:
+            color1, color2 = self._chat_result_colors(summary)
+            for text, color, font in (
+                (summary.get("name1") or "?", color1, self.font_bold),
+                ("vs", MUTED, self.font_normal),
+                (summary.get("name2") or "?", color2, self.font_bold),
+            ):
+                ctk.CTkLabel(info, text=text, text_color=color, font=font).pack(
+                    side="left", padx=(0, 8)
+                )
+        def length_text(full_chat: fullchat.FullChat | None) -> str:
+            # A player who left early recorded a shorter replay than the match.
+            seconds = max(log.seconds, full_chat.seconds if full_chat else 0.0)
+            return replaychat.format_clock(seconds)
+
+        facts = [("theme/icon-clock.png", length_text(full))]
+        if summary and summary.get("map"):
+            facts.insert(0, ("theme/icon-map.png", str(summary["map"])))
+        length_label = None
+        for position, (icon, text) in enumerate(reversed(facts)):
+            # Packed from the right edge inwards, with air between the facts.
+            label = ctk.CTkLabel(
+                info, text=text, text_color=theme.TEXT_SOFT, font=self.font_normal,
+            )
+            label.pack(side="right", padx=(0, 18 if position else 0))
+            if icon.endswith("clock.png"):
+                length_label = label
+            ctk.CTkLabel(info, text="", image=self._asset_image(icon, (18, 18))).pack(
+                side="right", padx=(0, 8)
+            )
+        # Whose messages these are (or which are missing), right under the match.
+        note = ctk.CTkLabel(
+            shell, text=note_text, text_color=MUTED, font=self.font_meta,
+            wraplength=CHAT_MODAL_WIDTH, justify="left", anchor="w",
+        )
+        note_slot = ctk.CTkFrame(shell, fg_color="transparent", height=1)
+        note_slot.pack(fill="x", padx=28)
+        theme.OrnateRule(shell, bg=surface, color=GOLD_DARK, height=12).pack(
+            fill="x", padx=CHAT_MODAL_WIDTH // 4, pady=(14, 10)
+        )
+
+        def show_note(text: str, color: str = MUTED) -> None:
+            note.configure(text=text, text_color=color)
+            if text:
+                note.pack(in_=note_slot, fill="x", pady=(8, 0))
+            else:
+                note.pack_forget()
+
+        show_note(note_text)
+
+        # The messages live in their own frame, so a full-chat load can redraw
+        # them in place without rebuilding the window.
+        content = ctk.CTkFrame(shell, fg_color="transparent")
+        content.pack(fill="x")
+        colors = self._chat_side_colors(summary)
+        scroll: dict[str, ctk.CTkScrollableFrame | None] = {"body": None}
+
+        def render(messages: list[replaychat.ChatMessage]) -> None:
+            for child in content.winfo_children():
+                child.destroy()
+            scroll["body"] = None
+            if not messages:
+                ctk.CTkLabel(
+                    content, text="No one wrote in the chat during this match.",
+                    text_color=theme.TEXT_SOFT, font=self.font_normal,
+                ).pack(padx=28, pady=(10, 18), anchor="w")
+                return
+            body = ctk.CTkScrollableFrame(
+                content, width=CHAT_MODAL_WIDTH, height=CHAT_MODAL_MAX_HEIGHT,
+                fg_color="transparent",
+                scrollbar_button_color=GOLD_DARK, scrollbar_button_hover_color=GOLD,
+            )
+            body.pack(fill="both", padx=22, pady=(0, 10))
+            scroll["body"] = body
+            for index, message in enumerate(messages):
+                row = ctk.CTkFrame(
+                    body, corner_radius=6,
+                    fg_color=theme.CARD_HOVER if index % 2 == 0 else "transparent",
+                )
+                row.pack(fill="x", pady=(0, 4))
+                row.grid_columnconfigure(1, weight=1)
+                ctk.CTkLabel(
+                    row, text=message.clock, text_color=MUTED, font=self.font_meta,
+                ).grid(row=0, column=0, sticky="nw", padx=(16, 14), pady=(10, 0))
+                ctk.CTkLabel(
+                    row, text=message.name, text_color=colors.get(message.sender_id, TEXT),
+                    font=self.font_bold, anchor="w",
+                ).grid(row=0, column=1, sticky="w", pady=(8, 0), padx=(0, 16))
+                ctk.CTkLabel(
+                    row, text=message.text, text_color=theme.TEXT_SOFT,
+                    font=self.font_normal, anchor="w", justify="left",
+                    wraplength=CHAT_MODAL_WIDTH - 130,
+                ).grid(row=1, column=1, sticky="w", pady=(0, 10), padx=(0, 16))
+
+        # Footer: a thin rule, the message count and Copy chat.
+        ctk.CTkFrame(shell, height=1, fg_color=DIVIDER).pack(fill="x", padx=28)
+        footer = ctk.CTkFrame(shell, fg_color="transparent")
+        footer.pack(fill="x", padx=28, pady=(14, 20))
+        count = ctk.CTkLabel(footer, text="", text_color=theme.TEXT_SOFT, font=self.font_normal)
+        count.pack(side="left", pady=8)
+        copy_btn = ctk.CTkButton(
+            footer, text="Copy chat", width=140, height=40, font=self.font_bold,
+            image=self._asset_image("theme/icon-copy.png", (18, 18)), compound="left",
+            **theme.button_style("gold"),
+        )
+
+        def copy() -> None:
+            self.clipboard_clear()
+            self.clipboard_append(self._chat_transcript(state["messages"]))
+            copy_btn.configure(text="Copied")
+            win.after(
+                1500,
+                lambda: copy_btn.winfo_exists() and copy_btn.configure(text="Copy chat"),
+            )
+
+        copy_btn.configure(command=copy)
+
+        def show(messages: list[replaychat.ChatMessage]) -> None:
+            state["messages"] = messages
+            render(messages)
+            total = len(messages)
+            count.configure(text=f"{total} message" + ("" if total == 1 else "s"))
+            if not messages:
+                copy_btn.pack_forget()
+            elif not copy_btn.winfo_manager():
+                copy_btn.pack(side="right")
+
+        if not auto_load:
+            show(state["messages"])
+        else:
+            # The whole chat appears at once when every replay is in, rather
+            # than growing line by line; until then the list area says it's
+            # loading and how far along it is.
+            for child in content.winfo_children():
+                child.destroy()
+            loading = ctk.CTkLabel(
+                content, text=self._chat_note(recorder, None, loading=(0, 0)),
+                text_color=theme.TEXT_SOFT, font=self.font_normal,
+            )
+            loading.pack(padx=28, pady=(10, 18), anchor="w")
+
+            def progress(done: int, total: int) -> None:
+                if not closed.is_set() and loading.winfo_exists():
+                    loading.configure(
+                        text=self._chat_note(recorder, None, loading=(done, total))
+                    )
+
+            def finished(result: fullchat.FullChat) -> None:
+                if closed.is_set():
+                    return
+                if length_label is not None:
+                    length_label.configure(text=length_text(result))
+                show_note(self._chat_note(recorder, result))
+                show(result.messages)
+                fit()
+
+            def failed(message: str) -> None:
+                if "HTTP 429" in message:  # the long rate-limit text, said briefly
+                    message = ("the replay service is limiting requests; open the "
+                               "chat again in a few minutes.")
+                if not closed.is_set():
+                    show_note(self._chat_note(recorder, None, error=message))
+                    show(log.messages)  # what this replay alone holds
+                    fit()
+
+            lock = getattr(self, "_full_chat_lock", None)
+            if lock is None:
+                lock = self._full_chat_lock = threading.Lock()
+
+            def worker() -> None:
+                # One load at a time: a window opened while an earlier load is
+                # still running (its window may be closed) waits for it instead of
+                # running beside it, then finds its result saved if it was this match.
+                with lock:
+                    if closed.is_set():
+                        return  # closed while queued: never started, nothing lost
+                    # The run this one waited for may have just saved this very
+                    # match: then there is nothing to fetch.
+                    saved = fullchat.cached(self.cfg.downloads_dir, game_id)
+                    if saved is not None:
+                        self.after(0, lambda: finished(saved))
+                        return
+                    try:
+                        result = fullchat.load_full_chat(
+                            game_id, log,
+                            on_progress=lambda d, t: self.after(0, lambda: progress(d, t)),
+                        )
+                    except fullchat.Cancelled:
+                        return
+                    except Exception as exc:  # noqa: BLE001 - shown in the window, not raised
+                        text = str(exc) or "the replay service couldn't be reached."
+                        self.after(0, lambda: failed(text))
+                        return
+                    # Saved inside the lock, so a window waiting on it finds it
+                    # (and even if this window was closed as the last file landed).
+                    fullchat.save(self.cfg.downloads_dir, game_id, result)
+                self.after(0, lambda: finished(result))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", close)
+        # A click anywhere in the launcher closes it. This listens for the click
+        # itself, not for focus leaving: CTkToplevel hides and re-shows itself
+        # right after opening (to colour its title bar), which drops focus.
+        if not getattr(self, "_chat_outside_click_bound", False):
+            self.bind("<ButtonPress>", self._close_chat_on_outside_click, add="+")
+            self._chat_outside_click_bound = True
+
+        def fit() -> None:
+            """Size the list to its messages (up to the cap; it scrolls past that)
+            and keep the window centred on the launcher."""
+            win.update_idletasks()
+            body = scroll["body"]
+            if body is not None:
+                body.configure(height=min(CHAT_MODAL_MAX_HEIGHT, body.winfo_reqheight()))
+                win.update_idletasks()
+            w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+            x = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - h) // 2
+            win.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+
+        fit()
+        # No grab: the launcher stays clickable, and a click on it closes this.
+        win.lift(self)
+        win.focus_force()
+        win.after_idle(lambda: win.winfo_exists() and win.lift(self))
+
+    def _return_focus_to_launcher(self) -> None:
+        with contextlib.suppress(tk.TclError, KeyError):
+            # A chat opened in the meantime (the previous one closes as the next
+            # opens) keeps the focus it just took.
+            if not self.winfo_exists() or getattr(self, "_chat_window", None) is not None:
+                return
+            target = self.focus_lastfor() or self
+            target.focus_force()
+
+    def _close_chat_window(self) -> None:
+        close = getattr(self, "_chat_close", None)
+        if close is not None:
+            close()
+
+    def _close_chat_on_outside_click(self, _event=None) -> None:
+        """Bound on the main window, so it only sees clicks outside the chat
+        (the chat window's own widgets carry its tag, not the main window's)."""
+        self._close_chat_window()
+
     def _error(self, title: str, message: str) -> None:
         self._modal(title, message, buttons=[("OK", True)], title_color=LOSS)
 
@@ -4921,13 +5525,17 @@ class Panel(ctk.CTk):
                 self._country_failures.add(code)
         return loaded
 
-    def _entry(self, parent: ctk.CTkFrame, placeholder: str, width: int) -> IconEntry:
+    def _entry(
+        self, parent: ctk.CTkFrame, placeholder: str, width: int,
+        live_placeholder: bool = False,
+    ) -> IconEntry:
         return IconEntry(
             parent,
             placeholder=placeholder,
             width=width,
             font=self.font_normal,
             icon=self._asset_image("theme/icon-search.png", (26, 26)),
+            live_placeholder=live_placeholder,
         )
 
     def _accent_button(
@@ -5917,6 +6525,17 @@ class Panel(ctk.CTk):
         family = "Microsoft YaHei UI" if has_cjk else theme.FONT_BODY
         return self._canvas_font(size, weight="bold", family=family)
 
+    @staticmethod
+    def _with_lobby_rosters(summary: dict) -> dict:
+        """A custom game of more than two players lists everyone in ``_lobby``
+        but has no team rosters, so its names had no hover. Show the lobby
+        behind both names, the way an FFA does; the hover is the shared roster
+        tip, so its guards apply. Other games are returned as they are."""
+        lobby = summary.get("_lobby") or []
+        if len(lobby) > 2 and not summary.get("team1") and not summary.get("team2"):
+            return {**summary, "team1": lobby, "team2": lobby}
+        return summary
+
     def _draw_canvas_matchup(
         self,
         surface: VirtualListCanvas,
@@ -6149,8 +6768,10 @@ class Panel(ctk.CTk):
         starts = [column[0] for column in columns[:action_index]]
         ends = [column[1] for column in columns[:action_index]]
         action_left, action_right = columns[action_index]
+        # Download, then Chat to its right, centred together in ACTION.
         action_width = 144
-        action_x = (action_left + action_right - action_width) / 2
+        action_x = (action_left + action_right - ROW_ACTIONS_WIDTH) / 2
+        chat_x = action_x + action_width + ROW_ACTION_GAP
         when = (
             summary["started_at"].strftime("%Y-%m-%d %H:%M")
             if summary.get("started_at")
@@ -6234,7 +6855,11 @@ class Panel(ctk.CTk):
             compact=True,
         )
         game_id = int(summary.get("game_id") or 0)
-        destination = self.cfg.downloads_dir / f"AgeIV_Replay_{game_id}.rec"
+        # The replay on disk for this match, whatever it is called (an added
+        # replay keeps its own name); a fresh download gets the standard name.
+        destination = self._downloaded_ids.get(game_id) or (
+            self.cfg.downloads_dir / f"AgeIV_Replay_{game_id}.rec"
+        )
         state = self._canvas_download_states.get(game_id)
         if state is None:
             state = "downloaded" if destination.is_file() else "normal"
@@ -6273,6 +6898,50 @@ class Panel(ctk.CTk):
                 key=button_key,
                 redraw_on_hover=True,
             )
+        self._draw_row_chat_button(
+            surface,
+            summary,
+            destination if state == "downloaded" and destination.is_file() else None,
+            chat_x,
+            center_y,
+        )
+
+    def _draw_row_chat_button(
+        self,
+        surface: VirtualListCanvas,
+        summary: dict,
+        replay_path: Path | None,
+        left: float,
+        center_y: float,
+    ) -> None:
+        """Chat, right of Download. It only reads a replay already on disk, so
+        it stays disabled (and makes no network call) until the match is
+        downloaded."""
+        game_id = int(summary.get("game_id") or 0)
+        chat_key = ("chat", game_id)
+        face_path = "theme/button-chat-small-face.png"
+        size = (CHAT_SMALL_FACE_WIDTH, 36)
+        disabled = replay_path is None
+        if disabled:
+            face = self._canvas_disabled_photo(face_path, size)
+        elif surface.hover_key == chat_key:
+            face = self._canvas_hover_photo(face_path, size)
+        else:
+            face = self._canvas_photo(face_path, size)
+        if face is not None:
+            surface.canvas.create_image(
+                left + CHAT_SMALL_FACE_WIDTH / 2,
+                center_y,
+                image=face,
+                tags="list_dynamic",
+            )
+        if not disabled:
+            surface.add_hitbox(
+                (left, center_y - 20, left + CHAT_SMALL_FACE_WIDTH, center_y + 20),
+                lambda p=replay_path, s=summary: self._show_chat(p, s),
+                key=chat_key,
+                redraw_on_hover=True,
+            )
 
     def _canvas_download_click(
         self, summary: dict, surface: VirtualListCanvas
@@ -6301,12 +6970,22 @@ class Panel(ctk.CTk):
         left, top, right, bottom = self._canvas_row_background(
             surface, row_y, row_height, width, left=9, right=14
         )
+        # Play | Chat | Delete, right-aligned.
         delete_x = right - 15 - 148
-        play_x = delete_x - 24 - 148
+        chat_x = delete_x - 24 - 148
+        play_x = chat_x - 24 - 148
         play_key = ("play", str(path))
         delete_key = ("delete", str(path))
+        chat_key = ("chat", str(path))
         play_path = "theme/button-play-face.png"
         delete_path = "theme/button-delete-face.png"
+        chat_path = "theme/button-chat-face.png"
+        # Chat only reads the file, so the playback lock never applies to it.
+        chat_face = (
+            self._canvas_hover_photo(chat_path, (144, 42))
+            if surface.hover_key == chat_key
+            else self._canvas_photo(chat_path, (144, 42))
+        )
         actions_disabled = self._replay_actions_locked()
         if actions_disabled:
             play_face = self._canvas_disabled_photo(play_path, (144, 42))
@@ -6327,6 +7006,14 @@ class Panel(ctk.CTk):
             canvas.create_image(play_x + 74, button_y, image=play_face, tags="list_dynamic")
         if delete_face is not None:
             canvas.create_image(delete_x + 74, button_y, image=delete_face, tags="list_dynamic")
+        if chat_face is not None:
+            canvas.create_image(chat_x + 74, button_y, image=chat_face, tags="list_dynamic")
+        surface.add_hitbox(
+            (chat_x, button_y - 23, chat_x + 148, button_y + 23),
+            lambda p=path, s=summary: self._show_chat(p, s),
+            key=chat_key,
+            redraw_on_hover=True,
+        )
         if not actions_disabled:
             surface.add_hitbox(
                 (play_x, button_y - 23, play_x + 148, button_y + 23),
@@ -6363,7 +7050,7 @@ class Panel(ctk.CTk):
             )
             self._draw_canvas_matchup(
                 surface,
-                summary,
+                self._with_lobby_rosters(summary),
                 content_left,
                 content_right,
                 top + 60,
@@ -6393,7 +7080,7 @@ class Panel(ctk.CTk):
                 content_left,
                 top + 58,
                 anchor="w",
-                text="Loading details…",
+                text=self._details_placeholder(item.get("game_id")),
                 fill=theme.TEXT_SOFT,
                 font=self.font_meta,
                 tags="list_dynamic",
@@ -6609,8 +7296,9 @@ class Panel(ctk.CTk):
             for child in frame.winfo_children():
                 child.destroy()
         status.configure(text=f"Searching '{query}'…")
-        self._suggest_token += 1  # newer search invalidates an older one's async refresh
-        args = (query, frame, status, target_entry, after_pick, on_ready, self._suggest_token)
+        token = self._suggest_tokens.get(id(frame), 0) + 1
+        self._suggest_tokens[id(frame)] = token  # supersedes this tab's older search
+        args = (query, frame, status, target_entry, after_pick, on_ready, token)
         threading.Thread(target=self._suggest_worker, args=args, daemon=True).start()
 
     @staticmethod
@@ -6623,6 +7311,8 @@ class Panel(ctk.CTk):
         # rather than being flattened into "something went wrong". The shared
         # wording names no host on purpose: it is the user's network being
         # limited, not one server misbehaving.
+        if isinstance(exc, ratelimit.RateLimited):
+            return str(exc)  # paused after a 429, with how long is left
         if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
             return aoe4world.RATE_LIMIT_MSG
         return f"Something went wrong contacting {service}."
@@ -6646,7 +7336,7 @@ class Panel(ctk.CTk):
             msg = self._api_error_text(exc)
 
             def fail() -> None:
-                if token is not None and token != self._suggest_token:
+                if token is not None and token != self._suggest_tokens.get(id(frame)):
                     return  # a newer search superseded this one
                 status.configure(text=msg)
                 if on_ready is not None:
@@ -6658,7 +7348,7 @@ class Panel(ctk.CTk):
         # Show the list at once; flags are fetched afterwards so a slow flagcdn
         # can never hold the results back (it used to block the whole render).
         def render() -> None:
-            if token is not None and token != self._suggest_token:
+            if token is not None and token != self._suggest_tokens.get(id(frame)):
                 return  # superseded — the newer search owns the frame now
             self._render_suggestions(
                 players, query, frame, status, target_entry, after_pick, on_ready
@@ -6671,7 +7361,7 @@ class Panel(ctk.CTk):
         if self._load_country_flags(players):
 
             def refresh() -> None:
-                if token is not None and token != self._suggest_token:
+                if token is not None and token != self._suggest_tokens.get(id(frame)):
                     return
                 self._render_suggestions(
                     players, query, frame, status, target_entry, after_pick, None
@@ -7579,6 +8269,15 @@ class Panel(ctk.CTk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _refresh_match_lists(self) -> None:
+        """Repaint every match list, so the same match in every tab shows its
+        Chat enabled once its replay is downloaded."""
+        for name in ("games", "matches", "custom_list"):
+            surface = getattr(self, name, None)
+            if surface is not None:
+                with contextlib.suppress(tk.TclError):
+                    surface.refresh()
+
     def _download_done(
         self,
         btn: ctk.CTkButton | CanvasButtonProxy,
@@ -7593,6 +8292,7 @@ class Panel(ctk.CTk):
             warning.configure(text="")  # a successful download clears any prior warning
             self._save_match_info()  # persist the summary (set by the worker) across runs
             self.refresh_downloads()
+            self._refresh_match_lists()  # enable Chat for this match in every tab
         else:
             # The replay is gone from the server: remove its Download button for that
             # match. On the virtual canvas that means marking it "deleted" so the row
@@ -7682,6 +8382,19 @@ class Panel(ctk.CTk):
             else:
                 self._error("Import failed", detail)
 
+    def _replay_game_id(self, path: Path) -> int | None:
+        """The online match id recorded inside a replay (not taken from its
+        name, so an added replay called anything still gets its details).
+        Cached per (path, mtime, size): only the header is read, once."""
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        if key not in self._match_id_cache:
+            self._match_id_cache[key] = replay.read_match_id(path)
+        return self._match_id_cache[key]
+
     def _replay_order_key(self, path: Path) -> datetime:
         """Chronological sort key: the replay's own recorded time, so a manually added
         replay slots in by its match date instead of jumping to the top by filename.
@@ -7706,12 +8419,60 @@ class Panel(ctk.CTk):
             sorted(folder.glob("*.rec"), key=self._replay_order_key, reverse=True)
             if folder.exists() else []
         )
+        self._downloaded_ids = {}
+        for path in self._dl_files:
+            game_id = self._replay_game_id(path)
+            if game_id and game_id not in self._downloaded_ids:
+                self._downloaded_ids[game_id] = path
         self._prune_match_info(self._dl_files)  # forget replays deleted in-app or manually
+        self._dl_view = self._searched_downloads()
+        self._forget_deleted_downloads(self._dl_files)
         self._dl_page = min(max(1, self._dl_page), self._dl_total_pages())  # clamp after delete
         self._render_downloads_page()
 
+    def _forget_deleted_downloads(self, files: list[Path]) -> None:
+        """A match whose replay was deleted (in the app, by Delete all, or by
+        hand) shows Download again, and its Chat goes back to disabled. The
+        match lists remember "downloaded" per game, so without this the old
+        face stayed until the launcher was restarted."""
+        alive = {self._replay_game_id(p) for p in files}
+        gone = [
+            game_id for game_id, state in self._canvas_download_states.items()
+            if state == "downloaded" and game_id not in alive
+        ]
+        if not gone:
+            return
+        for game_id in gone:
+            del self._canvas_download_states[game_id]  # re-read from disk on next draw
+        self._refresh_match_lists()
+
+    def _dl_search_changed(self) -> None:
+        # Search once typing pauses, not on every key.
+        if self._dl_search_job is not None:
+            with contextlib.suppress(tk.TclError):
+                self.after_cancel(self._dl_search_job)
+        self._dl_search_job = self.after(150, self._dl_search_apply)
+
+    def _dl_search_apply(self) -> None:
+        self._dl_search_job = None
+        self._dl_page = 1
+        self._dl_view = self._searched_downloads()
+        self._render_downloads_page()
+        self.after(0, lambda: self._scroll_to_top(self.downloads))
+
+    def _searched_downloads(self) -> list[Path]:
+        """The downloaded replays matching the search box, newest first; those
+        without match details come last while a search is typed."""
+
+        def summary_for(path: Path) -> dict | None:
+            game_id = self._replay_game_id(path)
+            return self._info_cache.get(game_id) if game_id else None
+
+        query = self.dl_search.get() if hasattr(self, "dl_search") else ""
+        return replaysearch.search(self._dl_files, query, summary_for)
+
     def _dl_total_pages(self) -> int:
-        return max(1, (len(self._dl_files) + 49) // 50)
+        return max(1, (len(self._dl_view) + 49) // 50)
 
     def on_dl_prev_page(self) -> None:
         if self._dl_page > 1:
@@ -7751,18 +8512,33 @@ class Panel(ctk.CTk):
             self.dl_pager.pack_forget()
             self.dl_delete_all_btn.pack_forget()
             self.dl_count_label.configure(text="0 replays")
+            self.dl_search_count.configure(text="")
             self.downloads.set_items(
                 [{"_canvas_key": "empty", "message": "No downloaded replays yet."}],
                 renderer=self._draw_message_row,
                 row_height=50,
             )
             return
+        total = len(self._dl_files)
+        searching = bool(self.dl_search.get().strip())
+        self.dl_search_count.configure(
+            text=f"{len(self._dl_view)} of {total} replays" if searching else ""
+        )
+        if not self._dl_view:
+            self._set_scrollbar_visible(self.downloads, False)
+            self.dl_pager.pack_forget()
+            self.downloads.set_items(
+                [{"_canvas_key": "empty", "message": "No replays match the search."}],
+                renderer=self._draw_message_row,
+                row_height=50,
+            )
+            return
         context = self._load_search_context()  # game_id -> [searched_id, opponent_id]
         start = (self._dl_page - 1) * 50
-        visible_paths = self._dl_files[start : start + 50]
+        visible_paths = self._dl_view[start : start + 50]
         items = []
         for path in visible_paths:
-            game_id = aoe4world.game_id_from_name(path.name)
+            game_id = self._replay_game_id(path)
             info = self._info_cache.get(game_id) if game_id else None
             items.append(
                 {
@@ -7772,11 +8548,11 @@ class Panel(ctk.CTk):
                     "summary": info,
                 }
             )
-            if game_id and info is None and game_id not in self._info_fetching:
+            if info is None and self._info_due(game_id):
                 ctx = context.get(str(game_id))
                 ids = (int(ctx[0]), int(ctx[1])) if ctx and len(ctx) >= 2 else None
                 self._info_fetching.add(game_id)
-                args = (game_id, None, ids)
+                args = (game_id, None, ids, path)
                 threading.Thread(target=self._fetch_info, args=args, daemon=True).start()
         self.downloads.set_items(
             items,
@@ -7899,8 +8675,9 @@ class Panel(ctk.CTk):
     def _prune_match_info(self, files: list[Path]) -> None:
         """Drop cached info + search context for replays whose file is gone, so
         deleting a replay (in-app or manually) drops its stored info too."""
-        alive = {aoe4world.game_id_from_name(p.name) for p in files}
+        alive = {self._replay_game_id(p) for p in files}
         alive.discard(None)
+        fullchat.prune(self.cfg.downloads_dir, alive)
         stale = [g for g in list(self._info_cache) if g not in alive]
         if stale:
             for g in stale:
@@ -7911,18 +8688,58 @@ class Panel(ctk.CTk):
         if len(kept) != len(ctx):
             self._write_search_context(kept)
 
+    def _details_placeholder(self, game_id: int | None) -> str:
+        """What a downloaded replay's row says while it has no details: still
+        loading, or none to be had — no match id inside the file (an offline
+        game), or aoe4world couldn't give them (asked again later if that may
+        pass, and the row fills in if they come)."""
+        if game_id and (game_id in self._info_fetching or game_id not in self._info_failed):
+            return "Loading details…"
+        return "No match details"
+
+    def _info_due(self, game_id: int | None) -> bool:
+        """Should this replay's details be asked for now? Not while a request
+        for them is out, and not before a failed one may be retried."""
+        if not game_id or game_id in self._info_fetching:
+            return False
+        return time.monotonic() >= self._info_failed.get(game_id, 0.0)
+
     def _fetch_info(
         self,
         game_id: int,
         label: ctk.CTkLabel | None,
         ids: tuple[int, int] | None = None,
+        path: Path | None = None,
     ) -> None:
+        retry_in = float("inf")  # no answer to wait for: neither service has the game
         try:
-            summary = aoe4world.game_summary(game_id, ids)
-        except Exception:
+            with self._info_slots:
+                summary = aoe4world.game_summary(game_id, ids, strict=True)
+            if summary is None:
+                # aoe4world doesn't know it (custom games): ask the game's own
+                # match service. Only on that answer — never on an aoe4world
+                # failure or 429 — and one request at a time, since WorldsEdge
+                # is the stricter server. Seen from the searched player if there
+                # was one, else from whoever recorded the replay.
+                side = ids[0] if ids else (
+                    replaychat.read_recorder_id(path) if path is not None else None
+                )
+                with self._match_service_slots:
+                    summary = customgames.match_summary(game_id, side)
+        except Exception:  # noqa: BLE001 - failed, not "no such game": ask again later
             summary = None
+            retry_in = INFO_RETRY_SECONDS
         if not summary:
-            self.after(0, lambda: self._info_fetching.discard(game_id))
+            until = time.monotonic() + retry_in
+
+            def forget() -> None:
+                self._info_fetching.discard(game_id)
+                self._info_failed[game_id] = until
+                downloads = getattr(self, "downloads", None)
+                if isinstance(downloads, VirtualListCanvas):
+                    downloads.refresh()  # "Loading details…" -> "No match details"
+
+            self.after(0, forget)
             return
         self._info_cache[game_id] = summary
 
@@ -7932,6 +8749,11 @@ class Panel(ctk.CTk):
                 # Legacy fallback for any non-virtual surface.
                 with contextlib.suppress(Exception):
                     self._render_download_summary(label.master, summary)
+            elif self.dl_search.get().strip():
+                # The replay was listed last as "no details yet"; with them it is
+                # judged like the rest, so search again.
+                self._dl_view = self._searched_downloads()
+                self._render_downloads_page()
             elif isinstance(self.downloads, VirtualListCanvas):
                 for item in self.downloads.items:
                     if isinstance(item, dict) and item.get("game_id") == game_id:
@@ -8127,7 +8949,7 @@ class Panel(ctk.CTk):
                     modnames.lookup(
                         [req.guid for req in absent],
                         replaymods.player_steam_ids(path),
-                        match_id=aoe4world.game_id_from_name(Path(path).name),
+                        match_id=self._replay_game_id(Path(path)),
                     )
                 )
             self.after(0, lambda: self._missing_mod_names_ready(absent, found))
@@ -8265,7 +9087,8 @@ class Panel(ctk.CTk):
             auth_failed = False
             try:
                 built = service.watch_replay(
-                    self.cfg, path, report=report, cancel=self._cancel_event
+                    self.cfg, path, report=report, cancel=self._cancel_event,
+                    before_launch=lambda: self._pause_notice_before_launch(path),
                 )
             except service.DownloadCancelled:
                 cancelled = True  # user cancelled — not a failure, no error modal
@@ -8281,6 +9104,49 @@ class Panel(ctk.CTk):
             )
 
         threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _pause_notice_text(pauses: list[replaychat.Pause]) -> str:
+        def how_long(seconds: float) -> str:
+            minutes, rest = divmod(round(seconds), 60)
+            if not minutes:
+                return f"{rest} s"
+            return f"{minutes} min {rest} s" if rest else f"{minutes} min"
+
+        times = "\n".join(f"•  {pause.clock}, for {how_long(pause.seconds)}" for pause in pauses)
+        when = "the time below" if len(pauses) == 1 else "the times below"
+        return (
+            f"This match was paused, so the replay may look frozen at {when}. "
+            f"Just wait.\n\n{times}"
+        )
+
+    def _pause_notice_before_launch(self, path: Path) -> None:
+        """Worker thread, everything ready, the game not started yet: if the
+        match was paused, say where, and start once the viewer has read it.
+        "Don't show again" holds until the launcher is closed."""
+        if self._pause_notice_hidden:
+            return
+        try:
+            pauses = replaychat.read_pauses(path)
+        except Exception:  # noqa: BLE001 - a notice that can't be worked out is skipped
+            return
+        if not pauses:
+            return
+        answered = threading.Event()
+
+        def ask() -> None:
+            try:
+                choice = self._modal(
+                    "Paused match", self._pause_notice_text(pauses),
+                    buttons=[("Don't show again", "hide"), ("OK", "ok")],
+                )
+                if choice == "hide":
+                    self._pause_notice_hidden = True
+            finally:
+                answered.set()  # either way the replay starts
+
+        self.after(0, ask)
+        answered.wait()
 
     def _show_cancel(self, show: bool) -> None:
         """Show the tiny ✕ cancel box next to the progress (only while downloading)."""

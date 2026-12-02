@@ -122,7 +122,7 @@ def delete_all_replays(cfg: Config) -> int:
             with contextlib.suppress(OSError):
                 rec.unlink()
                 removed += 1
-        for cache in (".match-info.json", ".search-context.json"):
+        for cache in (".match-info.json", ".search-context.json", ".match-chat.json"):
             with contextlib.suppress(OSError):
                 (folder / cache).unlink(missing_ok=True)
     return removed
@@ -356,7 +356,7 @@ def _build_for_replay(
     # it works even when the replay's local timestamp couldn't be parsed at all, so
     # try it before giving up (a non-Gregorian locale must not block resolution).
     when = stamp.value if stamp else None
-    game_id = aoe4world.game_id_from_name(Path(replay_path).name)
+    game_id = replay.read_match_id(Path(replay_path))  # from inside, not the name
     if game_id:
         utc = aoe4world.game_started_at_utc(game_id)
         if utc:
@@ -945,8 +945,13 @@ def watch_replay(
     no_launch: bool = False,
     report: Callable[[progress.Event | None], None] | None = None,
     cancel: threading.Event | None = None,
+    before_launch: Callable[[], None] | None = None,
 ) -> str | None:
     """Full flow: reconstruct the matching build and play the replay.
+
+    ``before_launch`` (if given) runs once everything is ready, right before the
+    game is started, and the launch waits for it to return (the panel uses it to
+    tell the viewer the match was paused).
 
     ``report`` (if given) receives a :class:`progress.Event` each time the work
     changes phase or measurably advances, and ``None`` once nothing is running
@@ -998,7 +1003,7 @@ def watch_replay(
                 names = modnames.lookup(
                     [req.guid for req in absent],
                     replaymods.player_steam_ids(replay_path),
-                    match_id=aoe4world.game_id_from_name(Path(replay_path).name),
+                    match_id=replay.read_match_id(Path(replay_path)),
                 )
             raise RuntimeError(
                 "This replay was recorded with mod content that is not installed: "
@@ -1023,6 +1028,8 @@ def watch_replay(
             print(f"Playback replay: {playback.path}")
             rep.clear()
             return
+        if before_launch is not None:
+            before_launch()
         rep.phase("launch")
         try:
             # Launch through Steam (not a direct spawn): a directly spawned game runs
@@ -1069,6 +1076,8 @@ def watch_replay(
         rep.clear()
         return
 
+    if before_launch is not None:
+        before_launch()
     rep.phase("launch")
     try:
         launch.launch_replay(

@@ -98,6 +98,67 @@ def _read_replay_bytes(path: Path) -> bytes:
     return raw
 
 
+# The online match id sits in the header's INFO/DATADATA chunk right after a
+# fixed lead-in: <u32 8><u32 ?><u64 0><u64 match id>. Checked on 96 local
+# replays across builds 2638-12388: every one named after its match carried
+# exactly that id once; an offline match (or a synthetic test file) carries none.
+_MATCH_ID = re.compile(rb"\x08\x00\x00\x00.{4}\x00{8}(.{8})", re.S)
+_HEADER_READ = 256 * 1024  # headers are a few KB; never decompress the whole file
+
+
+def _read_head(path: Path, limit: int = _HEADER_READ) -> bytes:
+    """The first ``limit`` decompressed bytes of a replay (gzip or raw)."""
+    with open(path, "rb") as raw:
+        magic = raw.read(2)
+        raw.seek(0)
+        if magic == _GZIP_MAGIC:
+            with gzip.GzipFile(fileobj=raw) as unpacked:
+                return unpacked.read(limit)
+        return raw.read(limit)
+
+
+def _info_data(head: bytes) -> bytes | None:
+    """The body of the header's INFO/DATADATA chunk, or None."""
+    offset = head.find(b"Relic Chunky")
+    while offset >= 0 and head.startswith(b"Relic Chunky", offset):
+        offset += 24  # magic, version, platform
+        stack: list[tuple[bytes, int]] = []  # (folder id, end) we are inside
+        while offset + 20 <= len(head) and head[offset:offset + 4] in (b"FOLD", b"DATA"):
+            while stack and offset >= stack[-1][1]:
+                stack.pop()
+            kind, cid = head[offset:offset + 4], head[offset + 4:offset + 8]
+            size = int.from_bytes(head[offset + 12:offset + 16], "little")
+            body = offset + 20 + int.from_bytes(head[offset + 16:offset + 20], "little")
+            if body + size > len(head):
+                return None
+            if kind == b"FOLD":
+                stack.append((cid, body + size))
+                offset = body
+                continue
+            if cid == b"DATA" and stack and stack[-1][0] == b"INFO":
+                return head[body:body + size]
+            offset = body + size
+        while stack and offset >= stack[-1][1]:
+            stack.pop()
+    return None
+
+
+def read_match_id(path: Path) -> int | None:
+    """The online match id recorded inside a replay, whatever the file is
+    called; None for an offline match or a file this can't read."""
+    try:
+        info = _info_data(_read_head(Path(path)))
+    except (OSError, EOFError, ValueError):  # unreadable or a corrupt gzip
+        return None
+    if not info:
+        return None
+    ids = {
+        int.from_bytes(m.group(1), "little") for m in _MATCH_ID.finditer(info)
+    }
+    ids = {i for i in ids if 1_000_000 < i < 10_000_000_000}
+    return ids.pop() if len(ids) == 1 else None
+
+
 # Replay timestamps appear in several locale formats. Python's %d/%m/%H accept
 # both zero-padded and unpadded input, so each line below covers its width
 # variants. Tried in order; first match wins (mirrors the original tool).
