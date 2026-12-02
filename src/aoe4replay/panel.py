@@ -165,6 +165,10 @@ CHAT_SMALL_FACE_WIDTH = 104
 ROW_ACTION_GAP = 8
 ROW_ACTIONS_WIDTH = 144 + ROW_ACTION_GAP + CHAT_SMALL_FACE_WIDTH
 RESULT_ACTION_MIN_WIDTH = ROW_ACTIONS_WIDTH + 12.0
+# Space between the 148 px slots of Play | Chat | Delete. Each 144 px face sits
+# centred in its slot, so the visible gap is this + 4: 13 px, the same as the
+# gap between "Add replay file" and "Delete all replays" above the list.
+DOWNLOAD_ROW_BUTTON_GAP = 9
 # While the divider is dragged, the panes follow once the mouse rests this long.
 SPLIT_SETTLE_MS = 200
 INFO_PARALLEL = 8          # downloaded replays' detail requests at once
@@ -522,7 +526,6 @@ class IconEntry(ctk.CTkFrame):
         width: int,
         font: ctk.CTkFont,
         icon: ctk.CTkImage | None,
-        live_placeholder: bool = False,
     ) -> None:
         super().__init__(
             master,
@@ -545,9 +548,7 @@ class IconEntry(ctk.CTkFrame):
         self.icon_label.pack(side="left", padx=(7, 0), fill="y")
         self.entry = ctk.CTkEntry(
             self,
-            # CTk shows its placeholder only while the box is unfocused; a live
-            # one is drawn by the hint label below instead.
-            placeholder_text=None if live_placeholder else placeholder,
+            placeholder_text=placeholder,
             height=44,
             font=font,
             fg_color="#03101c",
@@ -557,40 +558,15 @@ class IconEntry(ctk.CTkFrame):
             corner_radius=0,
         )
         self.entry.pack(side="left", fill="both", expand=True, padx=(0, 7), pady=2)
-        self._hint: ctk.CTkLabel | None = None
-        if live_placeholder:
-            # Shown whenever the box is empty, focused or not, so clearing it
-            # brings the hint straight back. It sits on the inner text field a
-            # few pixels right of where the blinking cursor stands, so the
-            # cursor stays visible; a click on it is a click in the box.
-            self._hint = ctk.CTkLabel(
-                self, text=placeholder, font=font, text_color=MUTED,
-                fg_color="#03101c", anchor="w",
-            )
-            self._hint.bind("<Button-1>", lambda _e: self.entry.focus_set())
-            for sequence in ("<KeyRelease>", "<FocusIn>", "<FocusOut>"):
-                self.entry.bind(sequence, lambda _e: self._sync_hint(), add="+")
-            self._sync_hint()
-
-    def _sync_hint(self) -> None:
-        if self._hint is None:
-            return
-        if self.entry.get():
-            self._hint.place_forget()
-        else:
-            text_field = getattr(self.entry, "_entry", self.entry)  # CTk's inner tk.Entry
-            self._hint.place(in_=text_field, x=4, rely=0.5, anchor="w")
 
     def get(self) -> str:
         return self.entry.get()
 
     def delete(self, first, last=None) -> None:
         self.entry.delete(first, last)
-        self._sync_hint()
 
     def insert(self, index, string) -> None:
         self.entry.insert(index, string)
-        self._sync_hint()
 
     def bind(self, sequence=None, command=None, add=None):
         if hasattr(self, "entry"):
@@ -3056,9 +3032,8 @@ class Panel(ctk.CTk):
         # The search box over the list (local only; see replaysearch).
         self.dl_tools = ctk.CTkFrame(dl_shell, fg_color="transparent")
         self.dl_tools.pack(fill="x", padx=(30, 40), pady=(6, 2))
-        self.dl_search = self._entry(  # width follows the profile box (responsive layout)
-            self.dl_tools, "Search player, map or civ", 240, live_placeholder=True
-        )
+        # The same box as the profile search, at the same width (responsive layout).
+        self.dl_search = self._entry(self.dl_tools, "Search player, map or civ", 240)
         self.dl_search.pack(side="left")
         self.dl_search.bind("<KeyRelease>", lambda _e: self._dl_search_changed(), add="+")
         self.dl_search_count = ctk.CTkLabel(
@@ -5525,17 +5500,13 @@ class Panel(ctk.CTk):
                 self._country_failures.add(code)
         return loaded
 
-    def _entry(
-        self, parent: ctk.CTkFrame, placeholder: str, width: int,
-        live_placeholder: bool = False,
-    ) -> IconEntry:
+    def _entry(self, parent: ctk.CTkFrame, placeholder: str, width: int) -> IconEntry:
         return IconEntry(
             parent,
             placeholder=placeholder,
             width=width,
             font=self.font_normal,
             icon=self._asset_image("theme/icon-search.png", (26, 26)),
-            live_placeholder=live_placeholder,
         )
 
     def _accent_button(
@@ -6972,8 +6943,8 @@ class Panel(ctk.CTk):
         )
         # Play | Chat | Delete, right-aligned.
         delete_x = right - 15 - 148
-        chat_x = delete_x - 24 - 148
-        play_x = chat_x - 24 - 148
+        chat_x = delete_x - DOWNLOAD_ROW_BUTTON_GAP - 148
+        play_x = chat_x - DOWNLOAD_ROW_BUTTON_GAP - 148
         play_key = ("play", str(path))
         delete_key = ("delete", str(path))
         chat_key = ("chat", str(path))
