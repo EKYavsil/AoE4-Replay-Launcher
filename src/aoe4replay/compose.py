@@ -7,6 +7,7 @@ are attempted first and fall back to a copy across volumes.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from collections.abc import Callable
@@ -15,14 +16,20 @@ from pathlib import Path
 from .config import Config
 from .manifest import ManifestRecord
 
+log = logging.getLogger(__name__)
 
-def link_or_copy(source: Path, target: Path) -> None:
+
+def link_or_copy(source: Path, target: Path) -> bool:
+    """Hard-link ``source`` to ``target``, copying when a link isn't possible.
+    Returns True for a link, False for a copy."""
     if target.exists():
         target.unlink()
     try:
         os.link(source, target)
+        return True
     except OSError:
         shutil.copyfile(source, target)
+        return False
 
 
 def find_missing(
@@ -80,6 +87,7 @@ def compose_launch_build(
 
     total = sum(1 for r in records if r.chunks != 0)
     materialised = 0
+    copied = 0
     last_pct = -1
     for record in records:
         if record.chunks == 0:  # directory / empty placeholder
@@ -87,16 +95,23 @@ def compose_launch_build(
         rel = record.path  # forward-slash separated; pathlib handles it on Windows
         source = next((root / rel for root in roots if (root / rel).is_file()), None)
         if source is None:
+            log.error("Compose: no source for %s (checked %d folders)", rel, len(roots))
             raise FileNotFoundError(
                 f"No source for {rel!r}: not in delta/supplement or seed ({cfg.steam_install})."
             )
         target = launch_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        link_or_copy(source, target)
+        if not link_or_copy(source, target):
+            copied += 1
         materialised += 1
         if progress and total:
             pct = materialised / total * 100.0
             if int(pct) != last_pct:  # throttle to ~100 updates
                 last_pct = int(pct)
                 progress(pct)
+    if copied:
+        # A copy costs disk and time where a link costs nothing; usually the
+        # build store and the game sit on different drives.
+        log.info("Compose: %d of %d files had to be copied (hard links not possible)",
+                 copied, materialised)
     return materialised

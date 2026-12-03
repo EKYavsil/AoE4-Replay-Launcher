@@ -7,14 +7,20 @@ downloaded on demand into ``tools/`` (gitignored).
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
+import time
 import urllib.request
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from .config import Config
+
+log = logging.getLogger(__name__)
 
 _UA = {"User-Agent": "aoe4-replay-launcher"}
 _RUNASDATE_URL = "https://www.nirsoft.net/utils/runasdate-x64.zip"
@@ -92,21 +98,44 @@ def _download_runasdate(dest: Path) -> Path:
     return dest
 
 
+def _fetch_tool(name: str, version: str, fetch: Callable[[], Path]) -> Path:
+    """Download a missing tool, logging what was fetched and whether it worked."""
+    log.info("%s is missing; downloading %s", name, version)
+    began = time.monotonic()
+    try:
+        path = fetch()
+    except Exception:
+        log.error("Downloading %s %s failed", name, version, exc_info=True)
+        raise
+    with contextlib.suppress(OSError):
+        log.info("%s %s ready (%d bytes, %.0f s)", name, version, path.stat().st_size,
+                 time.monotonic() - began)
+    return path
+
+
 def ensure_restic(cfg: Config) -> Path:
     if cfg.restic.is_file():
         return cfg.restic
-    url = _asset_url("restic/restic", "windows_amd64.zip", tag=_RESTIC_TAG)
-    return _download_and_extract_exe(url, "restic_*_windows_amd64.exe", cfg.restic)
+
+    def fetch() -> Path:
+        url = _asset_url("restic/restic", "windows_amd64.zip", tag=_RESTIC_TAG)
+        return _download_and_extract_exe(url, "restic_*_windows_amd64.exe", cfg.restic)
+
+    return _fetch_tool("restic", _RESTIC_TAG, fetch)
 
 
 def ensure_depotdownloader(cfg: Config) -> Path:
     if cfg.depotdownloader.is_file():
         return cfg.depotdownloader
-    url = _asset_url("SteamRE/DepotDownloader", "windows-x64.zip", tag=_DEPOTDOWNLOADER_TAG)
-    return _download_and_extract_exe(url, "DepotDownloader.exe", cfg.depotdownloader)
+
+    def fetch() -> Path:
+        url = _asset_url("SteamRE/DepotDownloader", "windows-x64.zip", tag=_DEPOTDOWNLOADER_TAG)
+        return _download_and_extract_exe(url, "DepotDownloader.exe", cfg.depotdownloader)
+
+    return _fetch_tool("DepotDownloader", _DEPOTDOWNLOADER_TAG, fetch)
 
 
 def ensure_runasdate(cfg: Config) -> Path:
     if cfg.runasdate.is_file():
         return cfg.runasdate
-    return _download_runasdate(cfg.runasdate)
+    return _fetch_tool("RunAsDate", "x64 package", lambda: _download_runasdate(cfg.runasdate))

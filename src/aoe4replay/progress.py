@@ -27,10 +27,13 @@ mid-run reads as a bug.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,7 @@ class Reporter:
     def __init__(self, sink: Callable[[Event | None], None] | None = None) -> None:
         self._sink = sink
         self._phase: Phase | None = None
+        self._phase_began = time.monotonic()
         self._pct: float | None = None
         self._detail: str | None = None
         self._sent_at = 0.0
@@ -175,7 +179,10 @@ class Reporter:
         """Enter a phase. Always emitted — a phase change is never throttled,
         because it is the one event the user is waiting to see."""
         with self._lock:
+            self._log_phase_end()
             self._phase = PHASES.get(key) or Phase(key, key.replace("_", " ").capitalize())
+            self._phase_began = time.monotonic()
+            log.info("Phase: %s%s", key, f" ({detail})" if detail else "")
             self._pct = None if pct is None else _clamp(pct)
             self._detail = detail
             self._emit()
@@ -206,6 +213,7 @@ class Reporter:
     def clear(self) -> None:
         """No operation is running; the panel drops the line entirely."""
         with self._lock:
+            self._log_phase_end()
             self._phase = None
             self._pct = None
             self._detail = None
@@ -243,6 +251,16 @@ class Reporter:
 
     # -- internals ------------------------------------------------------------
 
+    def _log_phase_end(self) -> None:
+        """How long the phase that is ending took, and how far it got: the one
+        record of where the time went once the screen has moved on."""
+        if self._phase is None:
+            return
+        with contextlib.suppress(Exception):
+            log.info("Phase %s took %.1f s%s", self._phase.key,
+                     time.monotonic() - self._phase_began,
+                     f" (reached {self._pct:.0f}%)" if self._pct is not None else "")
+
     def _emit(self) -> None:
         if self._phase is None:
             return
@@ -264,8 +282,10 @@ class Reporter:
             return
         # A progress line is decoration; a broken one must never take down a
         # download that is otherwise fine.
-        with contextlib.suppress(Exception):
+        try:
             self._sink(event)
+        except Exception:  # noqa: BLE001
+            log.debug("Progress display callback failed", exc_info=True)
 
 
 def _clamp(pct: float) -> float:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -25,8 +26,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import launch
+from .applog import CONSOLE
 from .config import Config
 from .manifest import ManifestRecord
+
+log = logging.getLogger(__name__)
 
 
 def _safe(build_id: str) -> str:
@@ -90,10 +94,12 @@ def mark_saved(cfg: Config, build_id: str) -> None:
     if saved is None:
         # The list exists but is unreadable: refuse to write, or we'd overwrite it
         # with a single entry and silently drop every previously saved build.
-        print("Build cache: saved list unreadable; not recording this save.")
+        log.warning("Build cache: saved list unreadable; not recording this save.",
+                    extra=CONSOLE)
         return
     saved.add(build_id)
     save_saved(cfg, saved)
+    log.info("Build %s marked as saved", build_id)
 
 
 def unmark_saved(cfg: Config, build_id: str) -> None:
@@ -187,11 +193,17 @@ def delete_build(cfg: Config, build_id: str) -> None:
     try:
         resolved = target.resolve()
     except OSError:
+        log.warning("Saved build %s: its folder path can't be resolved; not deleting", build_id)
         return
     if resolved == root or root not in resolved.parents:
+        log.warning("Saved build %s: folder is outside the builds folder; not deleting",
+                    build_id)
         return
     if target.exists():
         _force_rmtree(target)
+    with contextlib.suppress(OSError):
+        log.info("Saved build %s deleted%s", build_id,
+                 " (some files were left in place)" if target.exists() else "")
 
 
 def cleanup(cfg: Config) -> None:
@@ -204,12 +216,23 @@ def cleanup(cfg: Config) -> None:
         return
     saved = load_saved(cfg)
     if saved is None:
-        print("Build cache: saved list unreadable; skipping cleanup to be safe.")
+        log.warning("Build cache: saved list unreadable; skipping cleanup to be safe.",
+                    extra=CONSOLE)
         return
     if launch.is_game_running():
+        log.info("Build cache cleanup skipped: the game is running")
         return
     keep = {_safe(s) for s in saved}
+    removed = left = 0
     for entry in root.iterdir():
         if entry.is_dir() and entry.name not in keep:
             with contextlib.suppress(OSError):
                 _force_rmtree(entry)
+            with contextlib.suppress(OSError):
+                if entry.exists():
+                    left += 1
+                else:
+                    removed += 1
+    if removed or left:
+        log.info("Build cache cleanup: removed %d unsaved build(s)%s", removed,
+                 f", {left} could not be fully removed" if left else "")

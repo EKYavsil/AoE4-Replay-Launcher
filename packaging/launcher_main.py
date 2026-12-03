@@ -24,6 +24,8 @@ def main() -> None:
     except ImportError:
         pass  # source/dev runs (and the legacy build) don't ship velopack
 
+    from aoe4replay import applog
+
     # When Steam launches AoE4 through our LaunchOptions wrapper, the exe runs in
     # dispatch mode: start a pending reconstructed-build replay, or pass Steam's
     # original %command% through so normal Play is unaffected.
@@ -32,19 +34,29 @@ def main() -> None:
 
         if len(sys.argv) < 3:
             raise SystemExit("--steam-wrapper-dispatch requires a dispatch config path")
+        # The wrapper's log sits beside its dispatch config.
+        applog.start("wrapper", **steamwrap.log_settings(Path(sys.argv[2])))
         raise SystemExit(steamwrap.run_dispatch(Path(sys.argv[2]), sys.argv[3:]))
-
-    from aoe4replay import config
 
     if len(sys.argv) > 1:
         from aoe4replay.cli import app
 
-        app()
+        app()  # sets up its own log (cli.log, or panel.log for "panel")
         return
 
-    from aoe4replay import panel
+    import logging
 
-    panel.run(config.load())
+    applog.start("panel")
+    log = logging.getLogger("aoe4replay.launcher_main")
+
+    from aoe4replay import config, panel
+
+    try:
+        cfg = config.load()
+    except Exception:
+        log.critical("Could not load the configuration", exc_info=True)
+        raise
+    panel.run(cfg)
 
 
 if __name__ == "__main__":

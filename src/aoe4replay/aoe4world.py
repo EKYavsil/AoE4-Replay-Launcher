@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import json
+import logging
 import os
 import random
 import time
@@ -25,6 +26,9 @@ from pathlib import Path
 from typing import Any
 
 from . import nethttp, ratelimit
+from .applog import CONSOLE
+
+log = logging.getLogger(__name__)
 
 _API = "https://aoe4world.com/api/v0"
 # Relic's official replay endpoint; availability depends on the perspective
@@ -145,8 +149,10 @@ def _get_json(url: str, retries: int = 3, timeout: int = 15, strict: bool = Fals
         except ratelimit.RateLimited as exc:
             detail = str(exc)  # paused after a 429: asking again now is the problem
             break
-        except Exception:  # noqa: BLE001 - network/timeout: treat as a soft failure
+        except Exception as exc:  # noqa: BLE001 - network/timeout: treat as a soft failure
             detail = "couldn't reach aoe4world (check your connection)"
+            log.info("aoe4world request %s, attempt %d: %s: %s", url.split("?", 1)[0],
+                     attempt + 1, type(exc).__name__, exc)
         else:
             if status == 404:
                 return None  # not found is a real (empty) answer, not a failure
@@ -170,6 +176,9 @@ def _get_json(url: str, retries: int = 3, timeout: int = 15, strict: bool = Fals
             # Jittered, so requests that failed together don't retry together.
             low, high = _RETRY_WAITS[min(attempt, len(_RETRY_WAITS) - 1)]
             time.sleep(random.uniform(low, high))
+    # The path only: a query can hold a searched player name (the log filter
+    # would mask it anyway).
+    log.warning("aoe4world request %s failed: %s", url.split("?", 1)[0], detail)
     if strict:
         raise Aoe4WorldError(detail)
     return None
@@ -563,7 +572,7 @@ def _worldsedge_entries(match_id: int) -> list[dict] | None:
     - Raises :class:`_SourceUnavailable` if the list can't be fetched or read.
     """
     url = _WORLDSEDGE_REPLAYS.format(match_id=match_id)
-    print(f"[replay {match_id}] WorldsEdge list -> {url}")
+    log.info("[replay %s] WorldsEdge list -> %s", match_id, url, extra=CONSOLE)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _UA})  # noqa: S310
         with ratelimit.urlopen(req, timeout=30) as resp:
@@ -576,6 +585,8 @@ def _worldsedge_entries(match_id: int) -> list[dict] | None:
             raise _SourceUnavailable(RATE_LIMIT_MSG) from exc
         raise _SourceUnavailable(f"replay list request failed (HTTP {exc.code})") from exc
     except Exception as exc:  # noqa: BLE001 - network/timeout -> let the caller fall back
+        log.warning("[replay %s] WorldsEdge list request failed: %s: %s",
+                    match_id, type(exc).__name__, exc)
         raise _SourceUnavailable("couldn't reach the replay list service") from exc
     try:
         meta = json.loads(payload)
@@ -585,7 +596,8 @@ def _worldsedge_entries(match_id: int) -> list[dict] | None:
     code = (meta.get("result") or {}).get("code") if isinstance(meta, dict) else None
     files = meta.get("replayFiles") if isinstance(meta, dict) else None
     if code == _WE_NOT_FOUND:
-        print(f"[replay {match_id}] WorldsEdge: no replay available (deleted).")
+        log.info("[replay %s] WorldsEdge: no replay available (deleted).", match_id,
+                 extra=CONSOLE)
         return None  # definitive: the match has no replay (deleted / never existed)
     if code != _WE_SUCCESS or not isinstance(files, list) or not files:
         raise _SourceUnavailable(f"unexpected replay list response (code {code})")
@@ -643,25 +655,31 @@ def _download_via_worldsedge(
     if not real:
         raise _SourceUnavailable("replay list had no downloadable replay")
     real = _preferred_first(real, profile_ids or [])
-    print(f"[replay {match_id}] WorldsEdge: {len(real)} perspective(s) available.")
+    log.info("[replay %s] WorldsEdge: %d perspective(s) available.", match_id, len(real),
+             extra=CONSOLE)
     last_error: Exception | None = None
     for entry in real:
         blob = entry["url"]
         pid = entry.get("profile_id")
-        print(f"[replay {match_id}] GET blob (profile {pid}) -> {blob.split('?', 1)[0]}")
+        log.info("[replay %s] GET blob (profile %s) -> %s", match_id, pid,
+                 blob.split("?", 1)[0], extra=CONSOLE)
         try:
             req = urllib.request.Request(blob, headers={"User-Agent": _UA})  # noqa: S310
             with ratelimit.urlopen(req, timeout=120) as resp:
                 data = resp.read()
         except Exception as exc:  # noqa: BLE001 - one blob (expired/hiccup) -> try the next
             last_error = exc
-            print(f"[replay {match_id}] blob failed ({exc}); trying next perspective…")
+            log.warning("[replay %s] blob failed (%s); trying next perspective…", match_id, exc,
+                        extra=CONSOLE)
             continue
         if _is_replay(data):
             _save_replay(data, dest)
-            print(f"[replay {match_id}] SAVED via WorldsEdge / Azure blob ({len(data)} bytes).")
+            log.info("[replay %s] SAVED via WorldsEdge / Azure blob (%d bytes).",
+                     match_id, len(data), extra=CONSOLE)
             return True
         # 200 but no AOE4_RE signature (unexpected for a listed file) -> try the next
+        log.warning("[replay %s] blob for profile %s is not a replay (%d bytes); trying the next",
+                    match_id, pid, len(data))
     detail = f" ({last_error})" if last_error else ""
     raise _SourceUnavailable(f"listed replays could not be downloaded{detail}")
 
@@ -682,7 +700,7 @@ def _download_via_relic(match_id: int, profile_ids: list[int], dest: Path) -> bo
             continue
         tried.add(pid)
         url = replay_url(match_id, pid)
-        print(f"[replay {match_id}] fallback: Relic GET -> {url}")
+        log.info("[replay %s] fallback: Relic GET -> %s", match_id, url, extra=CONSOLE)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _UA})  # noqa: S310
             with ratelimit.urlopen(req, timeout=60) as resp:
@@ -691,21 +709,29 @@ def _download_via_relic(match_id: int, profile_ids: list[int], dest: Path) -> bo
             raise _SourceUnavailable(str(exc)) from exc
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 410):  # this id genuinely has no replay
+                log.info("[replay %s] Relic: no replay for profile %s (HTTP %d)",
+                         match_id, pid, exc.code)
                 continue
             if exc.code == 429:  # rate limited -> stop, don't hammer the rest
                 raise _SourceUnavailable(RATE_LIMIT_MSG) from exc
+            log.warning("[replay %s] Relic: HTTP %d for profile %s", match_id, exc.code, pid)
             error = exc  # 5xx etc. -> a real error, but a sibling id may still work
             continue
         except Exception as exc:  # noqa: BLE001 - network/timeout, treat as error
+            log.warning("[replay %s] Relic: request for profile %s failed (%s)",
+                        match_id, pid, exc)
             error = exc
             continue
         if _is_replay(data):
             _save_replay(data, dest)
-            print(f"[replay {match_id}] SAVED via Relic (profile {pid}).")
+            log.info("[replay %s] SAVED via Relic (profile %s).", match_id, pid, extra=CONSOLE)
             return True
         # HTTP 200 but no AOE4_RE signature -> this id has no real replay
+        log.info("[replay %s] Relic: profile %s answered without a replay (%d bytes)",
+                 match_id, pid, len(data))
     if error is not None:
         raise _SourceUnavailable(f"Could not reach the replay server: {error}")
+    log.info("[replay %s] Relic: no profile has a replay (%d asked)", match_id, len(tried))
     return False
 
 
@@ -728,7 +754,8 @@ def download_replay(match_id: int, profile_ids: list[int], dest: Path) -> bool:
         return _download_via_worldsedge(match_id, dest, profile_ids)
     except _SourceUnavailable as primary_exc:
         # Primary is unavailable (not a delete) -> probe perspectives on the legacy API.
-        print(f"[replay {match_id}] WorldsEdge unavailable ({primary_exc}); falling back to Relic.")
+        log.warning("[replay %s] WorldsEdge unavailable (%s); falling back to Relic.",
+                    match_id, primary_exc, extra=CONSOLE)
         try:
             return _download_via_relic(match_id, profile_ids, dest)
         except _SourceUnavailable as fallback_exc:
@@ -737,4 +764,6 @@ def download_replay(match_id: int, profile_ids: list[int], dest: Path) -> bool:
             reasons = (str(primary_exc), str(fallback_exc))
             limited = [r for r in reasons if "HTTP 429" in r]
             message = limited[-1] if limited else str(fallback_exc)
+            log.error("[replay %s] every source failed: WorldsEdge (%s), Relic (%s)",
+                      match_id, primary_exc, fallback_exc)
             raise RuntimeError(message) from fallback_exc

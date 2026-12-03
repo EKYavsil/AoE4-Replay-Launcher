@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import logging
 import os
 import selectors
 import socket
@@ -30,6 +31,8 @@ import time
 from urllib.parse import urlsplit
 
 from . import ratelimit
+
+log = logging.getLogger(__name__)
 
 # RFC 8305 "Connection Attempt Delay": how long one attempt gets a head start
 # before the next address is raced. 150 ms sits inside the RFC's 100-250 ms
@@ -212,7 +215,8 @@ def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tupl
     brake = ratelimit.host_key(url)
     ratelimit.acquire(brake)
     last_exc: Exception | None = None
-    for _attempt in range(2):
+    for attempt in range(2):
+        began = time.monotonic()
         conn = _pool.acquire(host, port, timeout)
         try:
             conn.request("GET", path, headers=request_headers)
@@ -224,11 +228,15 @@ def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tupl
                 _close(conn)
             else:
                 _pool.release(host, port, conn)
+            log.debug("GET %s%s -> %d (%d bytes, %.0f ms)", host, parts.path, status,
+                      len(body), (time.monotonic() - began) * 1000)
             return status, body
         except (OSError, http.client.HTTPException) as exc:
             # A connection taken from the pool may have been closed server-side
             # while idle, so the first write fails; retry once with a fresh one.
             _close(conn)
             last_exc = exc
+            log.debug("GET %s%s failed on attempt %d: %s: %s", host, parts.path,
+                      attempt + 1, type(exc).__name__, exc)
     assert last_exc is not None  # the loop either returns or records an exception
     raise last_exc

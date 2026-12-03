@@ -28,6 +28,9 @@ AgeIV_Replay_*
 # --- DepotDownloader remembered-login state (contains a Steam token; never commit) ---
 /steam_session/
 
+# --- diagnostic logs (panel.log, cli.log, crash dumps) ---
+/logs/
+
 # --- Python ---
 __pycache__/
 *.py[cod]
@@ -58,8 +61,7 @@ Thumbs.db
 # --- exe-version harvest cache (local runtime) ---
 /.exever/
 
-# --- kept local only: tests and any audit / report / scratch notes ---
-/tests/
+# --- local notes, never committed ---
 *_REPORT*.md
 *_AUDIT*.md
 *AUDIT_REPORT*.md

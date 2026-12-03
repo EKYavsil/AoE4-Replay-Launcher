@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import email.utils
 import json
+import logging
 import math
 import os
 import random
@@ -41,6 +42,10 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from .applog import CONSOLE
+
+log = logging.getLogger(__name__)
 
 AOE4WORLD = "aoe4world"
 WORLDSEDGE = "worldsedge"
@@ -135,6 +140,8 @@ def acquire(key: str | None) -> None:
         host = _state(key)
         now = _monotonic()
         if host.blocked_until > now:
+            log.debug("%s is paused for %.0f more s; request not sent",
+                      key, host.blocked_until - now)
             raise RateLimited(key, host.blocked_until - now)
         bucket = BUCKETS.get(key)
         if bucket is None:
@@ -147,6 +154,7 @@ def acquire(key: str | None) -> None:
         host.tokens -= 1  # below zero means this request reserved a future token
         wait = -host.tokens / rate if host.tokens < 0 else 0.0
     if wait > 0:
+        log.debug("Brake: waiting %.2f s before a request to %s", wait, key)
         _sleep(wait)
 
 
@@ -179,6 +187,8 @@ def report(key: str | None, status: int, retry_after: object = None) -> None:
             if host.blocked_until > now:
                 # A reply to a request sent before the pause began: same 429,
                 # not a new strike. Only a longer Retry-After moves the end.
+                log.info("[rate-limit] %s: another 429 from a request sent before the pause",
+                         key)
                 changed = True  # the caution window moved
                 if asked:
                     host.blocked_until = max(host.blocked_until,
@@ -195,12 +205,16 @@ def report(key: str | None, status: int, retry_after: object = None) -> None:
                 host.last_429 = now
                 host.blocked_until = now + wait
                 changed = True
-                print(f"[rate-limit] {key}: HTTP 429 (#{host.strikes} in a row); "
-                      f"no requests to it for {wait:.0f} s")
+                log.warning("[rate-limit] %s: HTTP 429 (#%d in a row); "
+                            "no requests to it for %.0f s", key, host.strikes, wait,
+                            extra=CONSOLE)
+                if asked:
+                    log.info("[rate-limit] %s asked to wait %.0f s (Retry-After)", key, asked)
         elif status < 500 and host.strikes and host.blocked_until <= now:
             host.strikes = 0  # answered normally again: the run of 429s is over
             host.last_429 = None
             changed = True
+            log.info("[rate-limit] %s answered normally again; its 429 count is reset", key)
     if changed:
         _save()
 
@@ -237,8 +251,11 @@ def _load() -> None:
         hosts = data["hosts"]
         if not isinstance(hosts, dict):
             return
+    except FileNotFoundError:
+        return  # no pause was ever saved
     except (OSError, ValueError, KeyError, TypeError):
-        return  # no file or a broken one: no pause
+        log.info("Saved rate-limit state unreadable; starting without pauses")
+        return  # a broken file: no pause
     wall, mono = _wall(), _monotonic()
     for key, saved in hosts.items():
         if key not in (AOE4WORLD, WORLDSEDGE, RELIC, AZURE) or not isinstance(saved, dict):
@@ -257,6 +274,9 @@ def _load() -> None:
             if math.isfinite(age) and 0 <= age <= STRIKE_MEMORY:
                 host.strikes = max(0, min(int(saved.get("strikes", 0)), len(COOLDOWNS)))
                 host.last_429 = mono - age
+        if host.blocked_until > mono:
+            log.info("[rate-limit] %s is still paused from the last run: %.0f s left",
+                     key, host.blocked_until - mono)
 
 
 def _save() -> None:

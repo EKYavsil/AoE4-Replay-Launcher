@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+import sys
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from . import __version__, config
+from . import __version__, applog, config
+
+# Named outright: run as ``python -m aoe4replay.cli`` this module is "__main__",
+# which is outside the package logger and would lose every line.
+log = logging.getLogger("aoe4replay.cli")
 
 app = typer.Typer(
     add_completion=False,
     help="Reconstruct historical AoE4 builds and play old replays against them.",
 )
+
+
+@app.callback()
+def _setup_logging(ctx: typer.Context) -> None:
+    # Every command logs to cli.log and keeps its terminal output; "panel" opens
+    # the GUI, which logs to panel.log instead (set up in that command).
+    if ctx.invoked_subcommand != "panel":
+        applog.start("cli", console=True)
+        log.info("Command: %s", ctx.invoked_subcommand)
 
 ReplayArg = Annotated[
     Path, typer.Argument(exists=True, dir_okay=False, help="Path to a .rec replay")
@@ -31,6 +46,9 @@ _EXPECTED_ERRORS = (RuntimeError, ValueError, LookupError, FileNotFoundError, OS
 
 
 def _fail(message: str) -> None:
+    # With the traceback when called while handling an error, so the log keeps
+    # what the one-line message leaves out.
+    log.error("Command failed: %s", message, exc_info=sys.exc_info()[0] is not None)
     typer.secho(f"Error: {message}", fg=typer.colors.RED, err=True)
     raise typer.Exit(code=1)
 
@@ -95,9 +113,12 @@ def _ensure_steam_login(
         return cfg
     from . import service
 
-    with contextlib.suppress(Exception):
+    try:
         if service.replay_build_is_saved_locally(cfg, replay):
+            log.info("No Steam sign-in needed: the replay's build is saved locally")
             return cfg
+    except Exception:  # noqa: BLE001 - can't tell, so sign in to be safe
+        log.warning("Could not check for a locally saved build; signing in", exc_info=True)
     _steam_login_cli(cfg)
     return _load(config_path)  # reload so the freshly cached login is picked up
 
@@ -121,8 +142,10 @@ def watch(
         # does on close, so CLI use doesn't pile up build dirs. The restic delta stays,
         # so a re-watch rebuilds locally with no re-download. Skipped for --no-launch,
         # which exists to prepare a build on purpose.
-        with contextlib.suppress(Exception):
+        try:
             buildcache.cleanup(cfg)
+        except Exception:  # noqa: BLE001 - housekeeping; the watch itself went fine
+            log.warning("Build cache cleanup after the replay failed", exc_info=True)
 
 
 @app.command()
@@ -221,8 +244,16 @@ def panel(config_path: ConfigOpt = None) -> None:
     """Open the replay download/launch panel (GUI)."""
     from . import panel as panel_module
 
-    cfg = _load(config_path)
-    print(f"Data root: {cfg.project_root}  |  store: {cfg.repo}")  # which data the panel uses
+    # A terminal run still shows the panel's progress lines there; the windowed
+    # launch (pythonw, no stdout) only writes panel.log.
+    applog.start("panel", console=sys.stdout is not None)
+    try:
+        cfg = _load(config_path)
+    except Exception:
+        log.critical("Could not load the configuration", exc_info=True)
+        raise
+    # Which data the panel uses.
+    log.info("Data root: %s  |  store: %s", cfg.project_root, cfg.repo, extra=applog.CONSOLE)
     panel_module.run(cfg)
 
 

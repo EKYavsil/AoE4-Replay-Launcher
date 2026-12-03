@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
+
+log = logging.getLogger(__name__)
 
 _BASE_GAME_GUID = "0" * 32
 _CONTENT_REF = re.compile(rb"([0-9a-f]{32}):([A-Za-z0-9_]{1,48})")
@@ -93,7 +96,11 @@ def required_mods(path: Path) -> list[ModRequirement]:
     """
     try:
         head = _replay_head(path)
-    except OSError:
+    except OSError as exc:
+        # "Can't tell" is treated as "no mods": say so, it decides whether mods
+        # are moved aside for the playback.
+        log.warning("Could not read %s to check for mods (%s); treating it as vanilla",
+                    Path(path).name, exc)
         return []
     found: list[ModRequirement] = []
     seen: set[tuple[str, str]] = set()
@@ -156,8 +163,13 @@ def mods_in(root: Path) -> list[InstalledMod]:
     if not root.exists():
         return []
     mods: list[InstalledMod] = []
+    try:
+        archives = sorted(root.rglob("*.sga"))
+    except OSError as exc:
+        log.warning("Could not list the mods folder (%s); treating it as empty", exc)
+        return mods
     with contextlib.suppress(OSError):
-        for archive in sorted(root.rglob("*.sga")):
+        for archive in archives:
             guid = _sga_guid(archive)
             if guid:
                 mods.append(

@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import re
+import zlib
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -148,7 +149,7 @@ def read_match_id(path: Path) -> int | None:
     called; None for an offline match or a file this can't read."""
     try:
         info = _info_data(_read_head(Path(path)))
-    except (OSError, EOFError, ValueError):  # unreadable or a corrupt gzip
+    except (OSError, EOFError, ValueError, zlib.error):  # unreadable or a corrupt gzip
         return None
     if not info:
         return None

@@ -32,12 +32,15 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import logging
 import re
 import urllib.parse
 import zlib
 from dataclasses import dataclass
 
 from . import nethttp
+
+log = logging.getLogger(__name__)
 
 _UA = "aoe4-replay-launcher"
 _COMMUNITY = "https://aoe-api.worldsedgelink.com/community/leaderboard"
@@ -369,17 +372,22 @@ def lookup(
     # which costs two requests and reaches back only about ten custom games.
     fetched: dict[str, ModName] = {}
     if match_id is not None:
-        with contextlib.suppress(Exception):
+        try:
             fetched = resolve_by_match(match_id, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - names are decoration
+            log.info("Mod names by match %s failed: %s: %s", match_id, type(exc).__name__, exc)
     if steam_ids and any(guid not in fetched for guid in missing):
-        with contextlib.suppress(Exception):
+        try:
             # The by-match answer is authoritative, so it stays on top.
             fetched = {
                 **resolve_online(steam_ids, match_id=match_id, timeout=timeout),
                 **fetched,
             }
+        except Exception as exc:  # noqa: BLE001 - names are decoration
+            log.info("Mod names from player history failed: %s: %s", type(exc).__name__, exc)
     # Everything the response happened to carry is remembered, not only what was
     # asked for: it cost nothing extra and may answer the next replay for free.
     _memo.update(fetched)
     known.update({g: fetched[g] for g in missing if g in fetched})
+    log.info("Mod names: %d of %d found", len(known), len(wanted))
     return known

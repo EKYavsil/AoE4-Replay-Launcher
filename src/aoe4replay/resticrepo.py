@@ -8,16 +8,21 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import secrets
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import tools
+from .applog import CONSOLE
 from .config import Config
+
+log = logging.getLogger(__name__)
 
 _HOST = "aoe4"  # stable host so snapshots group cleanly regardless of machine name
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console pop-ups under pythonw
@@ -47,11 +52,13 @@ def _ensure_password(cfg: Config) -> Path:
     tmp.write_text(secrets.token_hex(24), encoding="ascii")
     try:
         os.link(tmp, pf)
+        log.info("Created a new local password for the build store")  # never its value
     except FileExistsError:
         pass  # another process created the password first — use theirs
     except OSError:  # hard links unsupported here -> best-effort create
         with contextlib.suppress(OSError):
             os.replace(tmp, pf)
+            log.info("Created a new local password for the build store (no hard links)")
             return pf
     with contextlib.suppress(OSError):
         tmp.unlink()
@@ -70,16 +77,30 @@ def _run(
     cfg: Config, args: list[str], *, capture: bool = False, check: bool = True
 ) -> subprocess.CompletedProcess:
     exe = tools.ensure_restic(cfg)
-    return subprocess.run(
+    began = time.monotonic()
+    result = subprocess.run(
         [str(exe), *args],
         env=_env(cfg),
-        check=check,
+        check=False,  # checked below, once the outcome is logged
         capture_output=capture,
         text=True,
         encoding="utf-8",  # restic emits UTF-8 JSON; decode it as such, not the OS code page
         errors="replace",  # (a non-ASCII repo path would otherwise mis-decode -> index misses)
         creationflags=_NO_WINDOW,
     )
+    elapsed = time.monotonic() - began
+    if result.returncode == 0:
+        log.debug("restic %s finished in %.1f s", args[0] if args else "", elapsed)
+    else:
+        # With check=False the caller reads the exit code itself (e.g. 10 means
+        # "no store yet" on a first run), so that is not a warning here.
+        detail = (result.stderr or "").strip().splitlines()[-5:] if capture else []
+        log.log(logging.WARNING if check else logging.INFO,
+                "restic %s exited with %d after %.1f s%s", args[0] if args else "",
+                result.returncode, elapsed, (":\n" + "\n".join(detail)) if detail else "")
+    if check:
+        result.check_returncode()  # the same CalledProcessError check=True raised
+    return result
 
 
 def _repo_state(cfg: Config) -> str:
@@ -110,6 +131,7 @@ def ensure_repo(cfg: Config) -> None:
     cfg.repo.parent.mkdir(parents=True, exist_ok=True)
     _ensure_password(cfg)
     if _repo_state(cfg) == "absent":
+        log.info("No build store yet; creating one")
         _run(cfg, ["init"])
 
 
@@ -137,7 +159,8 @@ def backup_delta(
     # Never create an empty snapshot: it would later read as "build already stored"
     # (has_build) while containing no files, blocking a real ingest. Skip instead.
     if not any(p.is_file() for p in Path(delta_dir).rglob("*")):
-        print(f"Nothing to store for {build_id} (empty delta); skipping restic backup.")
+        log.info("Nothing to store for %s (empty delta); skipping restic backup.", build_id,
+                 extra=CONSOLE)
         return
     args = ["backup", "--tag", build_id, "--host", _HOST, str(delta_dir)]
     if progress is not None:
@@ -277,6 +300,7 @@ def _run_json_streaming(
     stored build.
     """
     exe = tools.ensure_restic(cfg)
+    began = time.monotonic()
     proc = subprocess.Popen(  # noqa: S603
         [str(exe), *args],
         env=_env(cfg),
@@ -288,9 +312,13 @@ def _run_json_streaming(
         creationflags=_NO_WINDOW,
     )
     assert proc.stdout is not None
+    other: list[str] = []  # anything that isn't JSON progress: warnings, errors
     for line in proc.stdout:
         line = line.strip()
         if not line.startswith("{"):
+            if line:
+                other.append(line)
+                del other[:-10]
             continue
         with contextlib.suppress(json.JSONDecodeError):
             msg = json.loads(line)
@@ -298,7 +326,18 @@ def _run_json_streaming(
                 msg.get("percent_done"), (int, float)
             ):
                 progress(float(msg["percent_done"]) * 100.0)
+            elif msg.get("message_type") == "error":
+                other.append(str(msg.get("error") or msg)[:300])
+                del other[:-10]
     proc.wait()
+    elapsed = time.monotonic() - began
+    if proc.returncode == 0:
+        log.info("restic %s finished in %.0f s", args[0] if args else "", elapsed)
+    else:
+        # A restore is allowed to end non-zero (benign metadata warnings); the
+        # caller then checks the restored files. Record why either way.
+        log.warning("restic %s exited with %d after %.0f s%s", args[0] if args else "",
+                    proc.returncode, elapsed, (":\n" + "\n".join(other)) if other else "")
     if check and proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, [str(exe), *args])
 

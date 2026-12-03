@@ -14,6 +14,7 @@ import csv
 import ctypes
 import filecmp
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -28,7 +29,10 @@ from datetime import datetime
 from pathlib import Path
 
 from . import gamelog, replaymods, tools
+from .applog import CONSOLE
 from .config import Config
+
+log = logging.getLogger(__name__)
 
 # The game executable only. EssenceEditor.exe (the content editor) is deliberately
 # excluded — it is not the replay target.
@@ -188,7 +192,8 @@ def request_game_close() -> bool:
 
     user32.EnumWindows(enum_proc(collect), 0)
     sent = sum(1 for hwnd in targets if user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0))
-    print(f"Asked the game to close ({sent} window(s) of process(es) {sorted(pids)}).")
+    log.info("Asked the game to close (%d window(s) of process(es) %s).",
+             sent, sorted(pids), extra=CONSOLE)
     return sent > 0
 
 
@@ -213,7 +218,8 @@ def _start_replay_end_watcher(
             on_close_failed=on_close_failed,
         ).start()
     except Exception as exc:  # noqa: BLE001 - auto-close is a convenience, never required
-        print(f"Replay-end watcher not started ({exc}); the game will stay open at the end.")
+        log.warning("Replay-end watcher not started (%s); the game will stay open at the end.",
+                    exc, extra=CONSOLE)
         return None
 
 
@@ -254,6 +260,7 @@ class SteamRunWatcher:
         self._on_change = on_change
         self._thread: threading.Thread | None = None
         self._stop_event = None  # win32 auto/manual-reset event handle
+        self._last_logged: bool | None = None
 
     def start(self) -> None:
         if self._thread is not None or os.name != "nt":
@@ -265,6 +272,7 @@ class SteamRunWatcher:
         ]
         self._stop_event = kernel32.CreateEventW(None, True, False, None)  # manual-reset
         if not self._stop_event:
+            log.warning("Game-running watch not started: could not create its stop event")
             return
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -295,7 +303,9 @@ class SteamRunWatcher:
                 0,
                 winreg.KEY_READ | winreg.KEY_NOTIFY,
             )
-        except OSError:
+        except OSError as exc:
+            log.warning("Game-running watch not started: Steam's app key can't be opened (%s)",
+                        exc)
             with contextlib.suppress(Exception):
                 kernel32.CloseHandle(wintypes.HANDLE(change_event))
             return
@@ -308,12 +318,24 @@ class SteamRunWatcher:
                     wintypes.HANDLE(change_event), True,
                 )
                 if rc != 0:  # couldn't arm the notification -> stop watching
+                    log.warning("Game-running watch stopped: notification error %d", rc)
                     break
                 result = kernel32.WaitForMultipleObjects(2, waits, False, self._INFINITE)
                 if result != self._WAIT_OBJECT_0:
+                    if result != self._WAIT_OBJECT_0 + 1:  # not the stop event: an error
+                        log.warning("Game-running watch stopped: wait returned %#x", result)
                     break  # stop event signalled (or an error) -> exit the thread
-                with contextlib.suppress(Exception):
-                    self._on_change(steam_app_running(self._app_id))
+                try:
+                    running = steam_app_running(self._app_id)
+                    # Any value under the key wakes this (Steam rewrites several),
+                    # so only a real change of state is worth a line.
+                    if running != self._last_logged:
+                        self._last_logged = running
+                        log.info("Steam reports the game %s",
+                                 "running" if running else "not running")
+                    self._on_change(running)
+                except Exception:  # noqa: BLE001 - a UI callback must not end the watch
+                    log.warning("Game-running watch callback failed", exc_info=True)
         finally:
             with contextlib.suppress(Exception):
                 key.Close()
@@ -402,14 +424,21 @@ def _wait_for_steam_game_session(
     two waits. Without it the caller cannot tell "still starting" from "playing"
     — both are this one blocking call — and a "Starting the game" line would sit
     on screen for the entire match."""
+    began = time.monotonic()
     if not _wait_for_steam_running_state(cfg.app_id, True, appear_timeout):
-        print("AoE4 was not observed starting; not waiting.")
+        log.warning("AoE4 was not observed starting; not waiting.", extra=CONSOLE)
+        log.warning("Steam did not report the game running within %d s", appear_timeout)
         return
-    print("AOE4 is running. Waiting for it to exit...")
+    log.info("AOE4 is running. Waiting for it to exit...", extra=CONSOLE)
+    log.info("Game reported running %.1f s after launch", time.monotonic() - began)
+    started = time.monotonic()
     if on_started is not None:
-        with contextlib.suppress(Exception):  # a UI hook must not end the session wait
+        try:  # a UI hook must not end the session wait
             on_started()
+        except Exception:  # noqa: BLE001
+            log.warning("on_started hook failed", exc_info=True)
     _wait_for_steam_running_state(cfg.app_id, False, None)
+    log.info("Game exited after %.0f s", time.monotonic() - started)
 
 
 def _steam_logged_in() -> bool:
@@ -511,29 +540,37 @@ def _shutdown_steam(
     cfg: Config | None = None, timeout: int = 60, settle: float = _STEAM_SHUTDOWN_SETTLE
 ) -> None:
     steam = _steam_root(cfg) / "steam.exe"
+    log.info("Asking Steam to shut down")
     if steam.is_file():
         subprocess.run([str(steam), "-shutdown"], check=False, creationflags=_NO_WINDOW)
-    deadline = time.time() + timeout
+    began = time.time()
+    deadline = began + timeout
     while time.time() < deadline:
         if not _process_running("steam.exe"):
+            log.info("Steam closed after %.0f s", time.time() - began)
             time.sleep(settle)  # let Steam's trailing localconfig flush land before we write
             return
         time.sleep(1)
+    log.error("Steam did not close within %d s", timeout)
     raise RuntimeError("Steam did not close in time. Close Steam manually and try again.")
 
 
 def _start_steam(cfg: Config) -> None:
     if not cfg.steam_exe.is_file():
         raise FileNotFoundError(f"steam.exe was not found: {cfg.steam_exe}")
+    log.info("Starting Steam")
     subprocess.Popen([str(cfg.steam_exe)], creationflags=_NO_WINDOW)
 
 
 def _wait_for_steam_ready(timeout: int = 180) -> None:
-    deadline = time.time() + timeout
+    began = time.time()
+    deadline = began + timeout
     while time.time() < deadline:
         if _process_running("steam.exe") and _steam_logged_in():
+            log.info("Steam is running and signed in after %.0f s", time.time() - began)
             return
         time.sleep(1)
+    log.warning("Steam was not running and signed in within %d s", timeout)
     # The usual cause is simply that the user hasn't picked their account in Steam's
     # sign-in window yet — the connection is fine, Steam just isn't signed in. Say so
     # (not "connection failed") and tell them how to continue.
@@ -772,14 +809,29 @@ def _shim_exe_path(cfg: Config) -> Path:
     return _steam_wrapper_root(cfg) / "steamshim.exe"
 
 
+def _shim_check_path() -> str:
+    """The file whose existence tells the shim this launcher is still there.
+
+    Packaged builds check their own exe. A source install checks the wrapper
+    module the dispatcher imports, so deleting the source folder turns Steam
+    launches back into plain normal Play rather than a failing dispatcher.
+    """
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable))
+    from . import steamwrap
+
+    return str(Path(steamwrap.__file__).resolve())
+
+
 def _deploy_shim(cfg: Config) -> Path | None:
     """Copy the shim into the stable %LocalAppData% dir; return its path, or None.
 
-    Only used for packaged (frozen) builds — that's where surviving an app-folder
-    deletion matters. Source/dev runs use the direct dispatcher invocation.
+    Used whenever this launcher has a shim to offer: always in a packaged build,
+    and in a source install once ``packaging/steamshim.exe`` has been built. The
+    launch options then stay short (Steam cuts long ones) whatever folder the
+    launcher lives in, and survive the launcher being deleted. Without a shim the
+    direct dispatcher invocation is used instead.
     """
-    if not getattr(sys, "frozen", False):
-        return None
     src = _bundled_shim_path()
     if src is None:
         return None
@@ -788,7 +840,9 @@ def _deploy_shim(cfg: Config) -> Path | None:
     try:
         if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
             shutil.copyfile(src, dst)
+            log.info("Steam shim copied to the wrapper folder")
     except OSError:
+        log.warning("Could not copy the Steam shim; using the direct dispatcher", exc_info=True)
         return None
     return dst
 
@@ -811,6 +865,23 @@ def _write_shim_cfg(cfg: Config, check_path: str, prefix: str) -> None:
         raise
 
 
+#: Steam keeps a game's launch options in a fixed buffer and cuts anything past
+#: about 259 bytes (UTF-8), ``%command%`` first, which stops normal Play from
+#: working. Ours must stay under that, with a few bytes to spare.
+_LAUNCH_OPTIONS_MAX_BYTES = 255
+
+# Text that only our own wrapper invocations contain, in any form one has taken:
+# the package or wrapper module name (``-m aoe4replay.steamwrap`` or a path to
+# ``steamwrap.py``), the shim, the wrapper folder, or the packaged exe's flags.
+_WRAPPER_MARKERS = (
+    "aoe4replay",
+    "steamwrap",
+    "steamshim.exe",
+    "\\steam_wrapper\\",
+    "--steam-wrapper",
+)
+
+
 def _is_dispatch_launch_options(value: str) -> bool:
     return (
         "--steam-wrapper-dispatch" in value
@@ -819,8 +890,31 @@ def _is_dispatch_launch_options(value: str) -> bool:
     )
 
 
-def _is_replay_wrapper_launch_options(value: str) -> bool:
-    return _is_dispatch_launch_options(value) or "--steam-wrapper" in value
+def _is_replay_wrapper_launch_options(value: str, desired: str = "") -> bool:
+    """True if ``value`` is one of our wrapper invocations rather than the user's
+    own launch options. Besides the current forms this catches older or foreign
+    spellings, and one Steam cut short (a leading part of ``desired``), so none
+    of them is ever kept and replayed as the user's options."""
+    if _is_dispatch_launch_options(value):
+        return True
+    lowered = value.lower()
+    if any(marker in lowered for marker in _WRAPPER_MARKERS):
+        return True
+    text = value.strip()
+    return bool(desired) and len(text) >= 8 and desired.startswith(text)
+
+
+def _launch_options_size(value: str) -> int:
+    return len(value.encode("utf-8"))
+
+
+def _launch_options_too_long_message(size: int) -> str:
+    return (
+        "The launcher's folder path is too long for Steam's launch options "
+        f"({size} of the {_LAUNCH_OPTIONS_MAX_BYTES} characters Steam keeps). Steam "
+        "would cut it short, and the game would then not start at all. Move the "
+        "launcher to a shorter folder, for example C:\\AoE4ReplayLauncher, and try again."
+    )
 
 
 def _sanitize_original_launch_options(value: str) -> str:
@@ -895,6 +989,8 @@ def _write_active_replay_request(
             "time": runasdate_when.strftime("%H:%M:%S"),
         }
     _write_json_atomic(path, request)
+    log.info("Replay request written for the wrapper (valid %d s, %s)",
+             _REQUEST_TTL_SECONDS, "with RunAsDate" if "runasdate" in request else "no RunAsDate")
     return path
 
 
@@ -920,14 +1016,15 @@ def _ensure_steam_wrapper_integration(cfg: Config) -> bool:
     if shim is not None:
         # LaunchOptions points at the stable shim: it forwards to the launcher when
         # present, or passes Steam's command straight through if the app was deleted
-        # (so normal Play never breaks). check_path is the launcher exe itself.
-        _write_shim_cfg(cfg, str(Path(sys.executable)), prefix)
+        # (so normal Play never breaks).
+        _write_shim_cfg(cfg, _shim_check_path(), prefix)
         desired = f"{_quote_arg(shim)} %command%"
     else:
         desired = f"{prefix} %command%"
     current = _get_launch_options(localconfig, cfg.app_id)
     existing = _read_dispatch_config(cfg)
-    if _is_replay_wrapper_launch_options(current):
+    ours = _is_replay_wrapper_launch_options(current, desired)
+    if ours:
         original = _sanitize_original_launch_options(
             str(existing.get("original_launch_options") or "")
         )
@@ -935,10 +1032,27 @@ def _ensure_steam_wrapper_integration(cfg: Config) -> bool:
         original = _sanitize_original_launch_options(current)
 
     _write_dispatch_config(cfg, original)
+    # Whether options exist, not their text: they are the user's own settings.
+    log.info(
+        "Steam wrapper: launch options %s; the user's own options are %s; via %s",
+        "already point at the wrapper" if current == desired else (
+            "point at an older wrapper" if ours else "need the wrapper added"
+        ),
+        "set" if original else "empty", "the shim" if shim is not None else "the dispatcher",
+    )
     if current == desired:
         return False
 
-    print("Installing Steam replay wrapper integration (one-time Steam restart)...")
+    size = _launch_options_size(desired)
+    if size > _LAUNCH_OPTIONS_MAX_BYTES:
+        # Refused before Steam is touched: no restart and no write, so whatever
+        # the launch options are now (normal Play included) keeps working.
+        log.warning("Steam wrapper launch options would be %d bytes (limit %d); not installing",
+                    size, _LAUNCH_OPTIONS_MAX_BYTES)
+        raise RuntimeError(_launch_options_too_long_message(size))
+
+    log.info("Installing Steam replay wrapper integration (one-time Steam restart)...",
+             extra=CONSOLE)
     # Escalate the post-shutdown settle on the retry: a slow (e.g. HDD) Steam disk can
     # flush localconfig later than the first wait, so give the second attempt a wider
     # window before deciding Steam keeps clobbering the write.
@@ -966,10 +1080,15 @@ def _ensure_steam_wrapper_integration(cfg: Config) -> bool:
         # verify against whatever account Steam came back on (and, on a retry, write to
         # it). Then confirm the write actually stuck — on some machines Steam's shutdown
         # flush lands after ours and clobbers it, so retry once if it didn't.
-        with contextlib.suppress(Exception):
+        try:
             localconfig = _localconfig_path(cfg)
+        except Exception:  # noqa: BLE001 - verify against the file we wrote instead
+            log.warning("Could not re-resolve Steam's signed-in account after the restart",
+                        exc_info=True)
         if _get_launch_options(localconfig, cfg.app_id) == desired:
+            log.info("Steam wrapper launch options are in place after the restart")
             return True
+        log.warning("Steam reset the launch options after restarting (settle %.0f s)", settle)
     raise RuntimeError(
         "Steam keeps resetting the replay launch option after restarting. This is "
         "usually Steam Cloud or a permission issue overriding it — make sure Steam is "
@@ -1002,24 +1121,48 @@ def wrapper_restart_pending(cfg: Config) -> bool:
         current = _get_launch_options(localconfig, cfg.app_id)
     except Exception:  # noqa: BLE001 - prediction must never block a launch
         return False
-    if getattr(sys, "frozen", False) and _bundled_shim_path() is not None:
-        desired = f"{_quote_arg(_shim_exe_path(cfg))} %command%"
-    else:
-        desired = f"{_dispatcher_prefix(_steam_wrapper_dispatch_config(cfg))} %command%"
-    return current != desired
+    return current != _planned_launch_options(cfg)
+
+
+def _planned_launch_options(cfg: Config) -> str:
+    """The launch options the wrapper setup would write (read-only prediction)."""
+    if _bundled_shim_path() is not None:
+        return f"{_quote_arg(_shim_exe_path(cfg))} %command%"
+    return f"{_dispatcher_prefix(_steam_wrapper_dispatch_config(cfg))} %command%"
+
+
+def wrapper_setup_problem(cfg: Config) -> str | None:
+    """Why the replay wrapper can't be set up here, or None when it can.
+
+    Read-only and never raises, so the panel can ask before the Steam restart
+    notice rather than restarting Steam for a setup that would be refused. Today
+    the one such reason is launch options too long for Steam to keep whole.
+    """
+    try:
+        planned = _planned_launch_options(cfg)
+        size = _launch_options_size(planned)
+        if size <= _LAUNCH_OPTIONS_MAX_BYTES:
+            return None
+        localconfig = _localconfig_path(cfg)
+        if localconfig.is_file() and _get_launch_options(localconfig, cfg.app_id) == planned:
+            return None  # already in place, and working as it is
+    except Exception:  # noqa: BLE001 - a prediction must never block a launch
+        return None
+    return _launch_options_too_long_message(size)
 
 
 def heal_wrapper_paths(cfg: Config) -> None:
     """Refresh the shim's stored launcher path if the app was moved (or updated).
 
-    The shim lives in %LocalAppData% and survives a move; only the launcher path it
-    stores (shim.cfg) goes stale. When stale, normal Play still works (the shim
+    The shim lives in %LocalAppData% and survives a move; only the launcher paths
+    it stores (shim.cfg) go stale. When stale, normal Play still works (the shim
     falls back to passing Steam's command through), and an old-build replay would
     self-heal on launch — but refreshing here keeps the shim pointed at the live
     launcher immediately. No Steam restart: LaunchOptions still points at the
-    (unmoved) shim. Best-effort, packaged builds only, and only when already set up.
+    (unmoved) shim. Best-effort, only for a launcher that uses the shim, and only
+    when it is already set up.
     """
-    if not getattr(sys, "frozen", False):
+    if _bundled_shim_path() is None:
         return
     cfg_path = _steam_wrapper_root(cfg) / "shim.cfg"
     if not cfg_path.is_file():
@@ -1027,15 +1170,20 @@ def heal_wrapper_paths(cfg: Config) -> None:
     try:
         text = cfg_path.read_text(encoding="utf-16-le")
     except OSError:
+        log.warning("Could not read the Steam shim's settings", exc_info=True)
         return
-    stored_check = (text.lstrip("﻿").splitlines() or [""])[0]
-    current = str(Path(sys.executable))
-    if stored_check == current:
-        return  # already pointing at the live launcher
+    stored = [*text.lstrip("﻿").splitlines(), "", ""][:2]
+    current = _shim_check_path()
     prefix = _dispatcher_prefix(_steam_wrapper_dispatch_config(cfg))
-    with contextlib.suppress(OSError):
+    # Both lines: a source install can keep its folder and still change the
+    # interpreter in the prefix (a rebuilt virtual environment).
+    if stored == [current, prefix]:
+        return  # already pointing at the live launcher
+    try:
         _write_shim_cfg(cfg, current, prefix)
-        print("Refreshed Steam shim path after the launcher moved/updated.")
+        log.info("Refreshed Steam shim path after the launcher moved/updated.", extra=CONSOLE)
+    except OSError:
+        log.warning("Could not refresh the Steam shim's launcher path", exc_info=True)
 
 
 # --- temporary user-mods handling (unchanged from the direct-launch design) ----
@@ -1069,7 +1217,7 @@ def disable_user_mods(cfg: Config) -> ModsState | None:
     # inside the other (shutil.move into an existing dir). The timestamp prefix
     # keeps recover()'s newest-first ordering correct.
     disabled = root / f"{_BACKUP_PREFIX}{datetime.now():%Y%m%d%H%M%S}_{uuid.uuid4().hex[:8]}"
-    print("Temporarily disabling AOE4 user mods for replay launch...")
+    log.info("Temporarily disabling AOE4 user mods for replay launch...", extra=CONSOLE)
     shutil.move(str(cfg.mods_dir), str(disabled))
     return ModsState(original=cfg.mods_dir, disabled=disabled)
 
@@ -1099,10 +1247,15 @@ def _sweep_conflict_dirs(cfg: Config) -> None:
                 if not _same_contents(leftover / rel, cfg.mods_dir / rel)
             ]
             if unique:
-                print(f"Keeping {leftover.name}: it holds {len(unique)} mod(s) you don't have.")
+                log.info("Keeping %s: it holds %d mod(s) you don't have.",
+                         leftover.name, len(unique), extra=CONSOLE)
                 continue
             shutil.rmtree(leftover, ignore_errors=True)
-            print(f"Removed leftover duplicate mods folder {leftover.name}.")
+            if leftover.exists():
+                log.warning("Could not fully remove the duplicate mods folder %s", leftover.name)
+            else:
+                log.info("Removed leftover duplicate mods folder %s.", leftover.name,
+                         extra=CONSOLE)
 
 
 def recover_user_mods(cfg: Config) -> None:
@@ -1127,14 +1280,24 @@ def recover_user_mods(cfg: Config) -> None:
     # enough to make this bail — leaving a crashed session's mods disabled forever.
     # Ask whether a real mod archive is there instead.
     if replaymods.mods_in(cfg.mods_dir):
-        return  # the user's mods are in place; leave the backups for manual review
+        # the user's mods are in place; leave the backups for manual review
+        log.info("Found %d disabled-mods backup(s) but mods are in place; leaving them",
+                 len(backups))
+        return
     newest = backups[0]
-    with contextlib.suppress(OSError):
+    try:
         if cfg.mods_dir.exists():
             shutil.rmtree(cfg.mods_dir, ignore_errors=True)
         cfg.mods_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(newest), str(cfg.mods_dir))
-        print("Recovered user mods left disabled by a previous session.")
+        with contextlib.suppress(OSError):
+            if (cfg.mods_dir / newest.name).exists():
+                # The old folder couldn't be cleared, so the backup went inside it.
+                log.warning("Mods backup %s ended up inside the mods folder, not in its place",
+                            newest.name)
+        log.info("Recovered user mods left disabled by a previous session.", extra=CONSOLE)
+    except OSError:
+        log.warning("Could not recover the disabled mods backup %s", newest.name, exc_info=True)
 
 
 def _archives_relative_to(root: Path) -> set[Path]:
@@ -1199,16 +1362,23 @@ def restore_user_mods(state: ModsState | None) -> None:
             kept = _merge_new_archives(state.original, state.disabled)
             shutil.rmtree(state.original, ignore_errors=True)
             if kept:
-                print(f"Kept {kept} mod archive(s) that appeared while the replay ran.")
+                log.info("Kept %d mod archive(s) that appeared while the replay ran.", kept,
+                         extra=CONSOLE)
         except OSError as exc:
             # Last resort: park it rather than delete something we couldn't merge.
             conflict = state.original.with_name(
                 f"{state.original.name}{_CONFLICT_SUFFIX}{datetime.now():%Y%m%d%H%M%S}"
             )
             shutil.move(str(state.original), str(conflict))
-            print(f"Couldn't merge the recreated mods folder ({exc}); kept it at: {conflict}")
+            log.warning("Couldn't merge the recreated mods folder (%s); kept it at: %s",
+                        exc, conflict, extra=CONSOLE)
     shutil.move(str(state.disabled), str(state.original))
-    print("AOE4 user mods restored.")
+    with contextlib.suppress(OSError):
+        if (state.original / state.disabled.name).exists():
+            # The recreated folder couldn't be cleared, so the backup went inside it.
+            log.warning("Mods backup %s ended up inside the mods folder, not in its place",
+                        state.disabled.name)
+    log.info("AOE4 user mods restored.", extra=CONSOLE)
 
 
 def launch_replay_via_steam(
@@ -1244,7 +1414,7 @@ def launch_replay_via_steam(
         ]
         watcher = _start_replay_end_watcher(cfg, replay_name, on_replay_end, on_close_failed)
         try:
-            print(f"Launching AOE4 through Steam: {' '.join(args)}")
+            log.info("Launching AOE4 through Steam: %s", " ".join(args), extra=CONSOLE)
             subprocess.Popen(args)
             # The game runs as a child of Steam, so track Steam's own app "running"
             # flag (event-driven) rather than waiting on our forwarder Popen.
@@ -1293,11 +1463,12 @@ def launch_replay(
         if use_runasdate and when is not None:
             try:
                 runasdate_exe = tools.ensure_runasdate(cfg)
-                print(f"Launching with RunAsDate shim: {when:%Y-%m-%d %H:%M:%S}")
+                log.info("Launching with RunAsDate shim: %s", f"{when:%Y-%m-%d %H:%M:%S}",
+                         extra=CONSOLE)
             except Exception as exc:  # noqa: BLE001 - date shim is best-effort
-                print(
-                    f"{exc}\nRunAsDate unavailable; launching without the date shim "
-                    "(old builds may show date warnings)."
+                log.warning(
+                    "%s\nRunAsDate unavailable; launching without the date shim "
+                    "(old builds may show date warnings).", exc, extra=CONSOLE,
                 )
                 runasdate_exe = None
 
@@ -1311,14 +1482,16 @@ def launch_replay(
             runasdate_when=when if runasdate_exe is not None else None,
         )
         if restarted:
-            print("Steam replay wrapper is installed; future old replays will not restart Steam.")
+            log.info("Steam replay wrapper is installed; "
+                     "future old replays will not restart Steam.", extra=CONSOLE)
 
         args = [str(cfg.steam_exe), "-applaunch", cfg.app_id]
         # Started after the Steam restart above and right before the launch, so
         # everything the log held until now is behind the watcher's start.
         watcher = _start_replay_end_watcher(cfg, replay_name, on_replay_end, on_close_failed)
         try:
-            print(f"Launching reconstructed AOE4 build through Steam: {' '.join(args)}")
+            log.info("Launching reconstructed AOE4 build through Steam: %s", " ".join(args),
+                     extra=CONSOLE)
             subprocess.Popen(args, creationflags=_NO_WINDOW)
             _wait_for_steam_game_session(cfg, on_started=on_started)
         finally:

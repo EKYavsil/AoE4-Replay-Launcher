@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shutil
 import stat
@@ -37,6 +38,7 @@ from . import (
     replaymods,
     resticrepo,
 )
+from .applog import CONSOLE
 from .config import Config
 from .contentindex import ContentIndex
 from .depot import (  # noqa: F401 - re-exported for the panel to catch
@@ -44,6 +46,8 @@ from .depot import (  # noqa: F401 - re-exported for the panel to catch
     SteamAuthError,
 )
 from .hashcache import HashCache
+
+log = logging.getLogger(__name__)
 
 
 def _force_rmtree(path: Path) -> None:
@@ -80,6 +84,9 @@ def _force_rmtree(path: Path) -> None:
         # Retry via an extended-length path for trees deeper than MAX_PATH.
         with contextlib.suppress(OSError):
             shutil.rmtree("\\\\?\\" + str(path.resolve()), onexc=_onexc)
+    with contextlib.suppress(OSError):
+        if path.exists():
+            log.warning("Could not remove everything in %s; the rest is left in place", path)
 
 
 def _clean_stale_workdirs(cfg: Config) -> None:
@@ -117,14 +124,21 @@ def delete_all_replays(cfg: Config) -> int:
     """
     folder = cfg.downloads_dir
     removed = 0
+    failed = 0
     if folder.is_dir():
         for rec in folder.glob("*.rec"):
-            with contextlib.suppress(OSError):
+            try:
                 rec.unlink()
                 removed += 1
+            except OSError:
+                failed += 1
         for cache in (".match-info.json", ".search-context.json", ".match-chat.json"):
             with contextlib.suppress(OSError):
                 (folder / cache).unlink(missing_ok=True)
+    if failed:
+        log.warning("Deleted %d replay(s); %d could not be deleted", removed, failed)
+    else:
+        log.info("Deleted %d replay(s)", removed)
     return removed
 
 
@@ -138,6 +152,7 @@ def factory_reset(cfg: Config) -> None:
     falls back to defaults on the next launch, so Steam starts signed-out).
     """
     root = cfg.project_root
+    log.info("Factory reset: removing all app data under %s (logs are kept)", root)
     for directory in (
         cfg.repo,                # restic build store (the bulk of the space)
         cfg.downloads_dir,       # downloaded replays + their caches
@@ -153,8 +168,11 @@ def factory_reset(cfg: Config) -> None:
         root / ".restic-password",   # regenerated for the fresh store
         root / "config.local.toml",  # drops the cached Steam username -> signed out
     ):
-        with contextlib.suppress(OSError):
+        try:
             file.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Factory reset could not delete %s (%s)", file.name, exc)
+    log.info("Factory reset finished")
 
 
 def _work_dir(cfg: Config) -> Path:
@@ -194,11 +212,13 @@ def sync_build_map(cfg: Config, url: str = BUILD_MAP_URL, timeout: int = 5) -> b
         request = urllib.request.Request(url, headers={"User-Agent": "aoe4-replay-launcher"})
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             remote = json.loads(response.read())
-    except Exception:  # noqa: BLE001 - offline / transient failures are non-fatal
+    except Exception as exc:  # noqa: BLE001 - offline / transient failures are non-fatal
+        log.info("Build map sync skipped: could not fetch the online map (%s)", exc)
         return False
     if not isinstance(remote, list) or not all(
         isinstance(e, dict) and e.get("buildId") and e.get("depots") for e in remote
     ):
+        log.warning("Build map sync skipped: the online map is not in the expected format")
         return False
 
     # Hold the lock across the read-merge-write so a build inferred during a play
@@ -209,10 +229,13 @@ def sync_build_map(cfg: Config, url: str = BUILD_MAP_URL, timeout: int = 5) -> b
             try:
                 local = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
-                return False  # local map exists but is unreadable — never overwrite/lose it
+                # local map exists but is unreadable — never overwrite/lose it
+                log.warning("Build map sync skipped: the local map can't be read", exc_info=True)
+                return False
             if isinstance(local, dict):
                 local = [local]
             if not isinstance(local, list):
+                log.warning("Build map sync skipped: the local map is not a list")
                 return False
         else:
             local = []
@@ -227,12 +250,14 @@ def sync_build_map(cfg: Config, url: str = BUILD_MAP_URL, timeout: int = 5) -> b
         merged = sorted(by_id.values(), key=lambda e: e.get("validFrom") or "")
 
         if json.dumps(merged, sort_keys=True) == json.dumps(local, sort_keys=True):
+            log.info("Build map is up to date (%d builds)", len(merged))
             return False  # nothing new
         # Atomic write: a concurrent playback worker must never read a half-written map.
         path.parent.mkdir(parents=True, exist_ok=True)  # a fresh / just-reset root has no data/
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(merged, indent=4), encoding="utf-8")
         os.replace(tmp, path)
+        log.info("Build map updated: %d builds (was %d)", len(merged), len(local))
         return True
 
 
@@ -295,17 +320,18 @@ def harvest_versions(cfg: Config) -> int:
             _force_rmtree(tmp)
         if not version:
             # Don't mark seen: a *later* snapshot with the same id may have the exe.
-            print(f"  {bid}: no RelicCardinal.exe in this snapshot (trying any others)")
+            log.info("  %s: no RelicCardinal.exe in this snapshot (trying any others)", bid,
+                     extra=CONSOLE)
             continue
         seen.add(bid)
         by_id[bid] = replace(build, version=version)
         updated += 1
-        print(f"  {bid}: version {version}")
+        log.info("  %s: version %s", bid, version, extra=CONSOLE)
     if updated:
         buildmap.save_build_map(list(by_id.values()), map_path)
-        print(f"Harvested {updated} version(s) into {map_path.name}.")
+        log.info("Harvested %d version(s) into %s.", updated, map_path.name, extra=CONSOLE)
     else:
-        print("No new versions to harvest.")
+        log.info("No new versions to harvest.", extra=CONSOLE)
     return updated
 
 
@@ -328,7 +354,8 @@ def resolve_build(cfg: Config, stamp: datetime) -> buildmap.Build:
             current = buildmap.load_build_map(map_path)
             with contextlib.suppress(LookupError):
                 return buildmap.build_for_timestamp(stamp, current)
-            print(f"Build map did not cover this replay; inferred build {inferred.name}.")
+            log.info("Build map did not cover this replay; inferred build %s.", inferred.name,
+                     extra=CONSOLE)
             buildmap.save_build_map([*current, inferred], map_path)
         return inferred
 
@@ -349,8 +376,10 @@ def _build_for_replay(
 
     by_version = buildmap.build_for_version(version, builds) if version else None
     if by_version is not None:
-        print(f"Replay version {version} -> build {by_version.name} (exact match, no date used).")
+        log.info("Replay version %s -> build %s (exact match, no date used).",
+                 version, by_version.name, extra=CONSOLE)
         return by_version
+    log.info("Replay version %s is not in the build map; resolving by date", version)
 
     # Version unknown/unharvested: resolve by date. Prefer aoe4world's exact UTC —
     # it works even when the replay's local timestamp couldn't be parsed at all, so
@@ -361,8 +390,11 @@ def _build_for_replay(
         utc = aoe4world.game_started_at_utc(game_id)
         if utc:
             local = f"local was {stamp.value}" if stamp else "local timestamp unreadable"
-            print(f"aoe4world game {game_id}: UTC start {utc} ({local})")
+            log.info("aoe4world game %s: UTC start %s (%s)", game_id, utc, local, extra=CONSOLE)
             when = utc
+        else:
+            log.info("aoe4world has no start time for game %s; using the replay's own time",
+                     game_id)
     if when is None:
         raise RuntimeError(
             f"Couldn't resolve this replay: its exe version ({version}) isn't in the "
@@ -381,9 +413,9 @@ def _build_for_replay(
             f"Please report this replay so it can be handled correctly."
         )
     if version and not build.version:
-        print(
-            f"Replay version {version}: resolved {build.name} by date "
-            f"(no harvested version for this build yet)."
+        log.info(
+            "Replay version %s: resolved %s by date (no harvested version for this build yet).",
+            version, build.name, extra=CONSOLE,
         )
     return build
 
@@ -447,6 +479,11 @@ def _plan_sources(
                 )
     finally:
         hc.save()  # keep the hashes already computed, cancelled or not
+    log.info(
+        "Plan: %d files: %d from the live install, %d from the store (%d snapshots), "
+        "%d to download",
+        total, from_seed, sum(len(v) for v in reuse.values()), len(reuse), len(to_download),
+    )
     return reuse, to_download, from_seed
 
 
@@ -464,10 +501,12 @@ def _delta_seed(
     try:
         version = launch.installed_game_version(cfg)
         if not version:
+            log.info("Chunk delta: installed game version unknown; downloading full files.")
             return 0
         live = buildmap.build_for_version(version, buildmap.load_build_map(_build_map_path(cfg)))
         if live is None or not live.depots:
-            print("Chunk delta: live build's version not in the map; downloading full files.")
+            log.info("Chunk delta: live build's version not in the map; downloading full files.",
+                     extra=CONSOLE)
             return 0
         depot_id = int(build.depots[0].id)
         live_manifest_id = int(live.depots[0].manifest)
@@ -477,7 +516,8 @@ def _delta_seed(
         depot.fetch_manifest(cfg, live, live_dir, cancel=cancel)
         live_binary = live_dir / ".DepotDownloader" / f"{depot_id}_{live_manifest_id}.manifest"
         if not live_binary.is_file():
-            print("Chunk delta: live binary manifest not found; downloading full files.")
+            log.info("Chunk delta: live binary manifest not found; downloading full files.",
+                     extra=CONSOLE)
             return 0
         if rep is not None:
             rep.phase("seed")
@@ -486,9 +526,10 @@ def _delta_seed(
             target_dir, cancel=cancel,
             on_progress=rep.bytes_sink() if rep is not None else None,
         )
-        print(
-            f"Chunk delta: previous build {live.name} (manifest {live_manifest_id}); "
-            f"seeded {seeded}/{len(to_download)} live files as chunk sources."
+        log.info(
+            "Chunk delta: previous build %s (manifest %s); "
+            "seeded %d/%d live files as chunk sources.",
+            live.name, live_manifest_id, seeded, len(to_download), extra=CONSOLE,
         )
         return seeded
     except DownloadCancelled:
@@ -498,7 +539,9 @@ def _delta_seed(
         # surface it so the panel clears the stale login and prompts a reconnect,
         # rather than falling through to a full download that hits the same wall.
     except Exception as exc:  # noqa: BLE001 - chunk reuse is an optimisation, never fatal
-        print(f"Chunk delta seed skipped ({exc}); downloading full files.")
+        log.warning("Chunk delta seed skipped (%s); downloading full files.", exc,
+                    extra=CONSOLE)
+        log.debug("Chunk delta seed failure", exc_info=True)
         return 0
 
 
@@ -562,7 +605,8 @@ def _download_and_store(
         on_progress=rep.bytes_sink() if rep is not None else None,
     )
     deltaseed.cleanup(target_dir)
-    print(f"Storing {len(to_download)} downloaded file(s) in restic...")
+    log.info("Downloaded files verified.")
+    log.info("Storing %d downloaded file(s) in restic...", len(to_download), extra=CONSOLE)
     if rep is not None:
         rep.phase("store")
     resticrepo.backup_delta(
@@ -573,6 +617,7 @@ def _download_and_store(
     index.load()
     _index_stored(cfg, index, build.build_id, target_dir, {r.path: r for r in records}, to_download)
     index.save()
+    log.info("Stored and indexed build %s", build.build_id)
 
 
 def acquire_build(
@@ -584,9 +629,10 @@ def acquire_build(
     repaired: only files present in neither the seed nor the index are fetched.
     """
     resticrepo.ensure_repo(cfg)
-    print("Checking the build against the live install and the store...")
+    log.info("Checking the build against the live install and the store...", extra=CONSOLE)
     _reuse, to_download, from_seed = _plan_sources(cfg, records)
-    print(f"{from_seed} from live install, to download: {len(to_download)}.")
+    log.info("%d from live install, to download: %d.", from_seed, len(to_download),
+             extra=CONSOLE)
     if to_download:
         run = uuid.uuid4().hex[:8]
         delta_dir = _prepare_dir(_launch_work(cfg) / f"acquire_{build.path_id}_{run}")
@@ -607,7 +653,7 @@ def add_build(cfg: Config, replay_path: Path) -> buildmap.Build:
     stamp = replay.read_timestamp_optional(replay_path)  # version-first; date is a fallback
     build = _build_for_replay(cfg, replay_path, stamp)
     label = stamp.text if stamp else f"version {replay.read_version(replay_path)}"
-    print(f"Replay {label} -> build {build.name} ({build.build_id})")
+    log.info("Replay %s -> build %s (%s)", label, build.name, build.build_id, extra=CONSOLE)
 
     manifests_dir = _work_dir(cfg) / f"manifests_{build.path_id}"
     manifest_path = depot.fetch_manifest(cfg, build, manifests_dir)
@@ -654,7 +700,7 @@ def reindex(cfg: Config) -> int:
             root = resticrepo.restore_snapshot(cfg, short, restored, paths[0])
             if root is None:
                 _force_rmtree(restored)
-                print(f"  {short}: empty, skipped")
+                log.info(f"  {short}: empty, skipped", extra=CONSOLE)
                 continue
 
         count = 0
@@ -666,13 +712,13 @@ def reindex(cfg: Config) -> int:
             rel = file.relative_to(root).as_posix()
             index.add(file.stat().st_size, hc.sha1(file), short, f"{prefix}/{rel}")
             count += 1
-        print(f"  {short}: indexed {count} files")
+        log.info(f"  {short}: indexed {count} files", extra=CONSOLE)
         if restored is not None:
             _force_rmtree(restored)
 
     hc.save()
     index.save()
-    print(f"Content index now holds {len(index)} unique files.")
+    log.info(f"Content index now holds {len(index)} unique files.", extra=CONSOLE)
     return len(index)
 
 
@@ -685,7 +731,7 @@ def ingest_cache(cfg: Config, cache_dir: Path) -> int:
     cache_dir = Path(cache_dir)
     deltas = sorted(p for p in cache_dir.iterdir() if p.is_dir() and p.name.startswith("delta_"))
     if not deltas:
-        print(f"No delta_* folders found under {cache_dir}.")
+        log.info(f"No delta_* folders found under {cache_dir}.", extra=CONSOLE)
         return 0
 
     resticrepo.ensure_repo(cfg)
@@ -694,13 +740,13 @@ def ingest_cache(cfg: Config, cache_dir: Path) -> int:
     for delta in deltas:
         build_id = delta.name[len("delta_") :]
         if resticrepo.has_build(cfg, build_id):
-            print(f"  skip {build_id} (already stored)")
+            log.info(f"  skip {build_id} (already stored)", extra=CONSOLE)
             continue
-        print(f"  storing {build_id} from {delta}")
+        log.info(f"  storing {build_id} from {delta}", extra=CONSOLE)
         resticrepo.backup_delta(cfg, build_id, delta)
         stored += 1
         newly_stored.append((delta, build_id))
-    print(f"Ingest complete. Newly stored builds: {stored}")
+    log.info(f"Ingest complete. Newly stored builds: {stored}", extra=CONSOLE)
     if newly_stored:
         _index_ingested(cfg, newly_stored)
     return stored
@@ -714,7 +760,8 @@ def _index_ingested(cfg: Config, items: list[tuple[Path, str]]) -> None:
     restore and no full ``reindex`` — so it never unlinks/rebuilds the existing
     index (it only loads, adds, and saves), and a problem with one build can't
     blank the whole index."""
-    print("Indexing the ingested builds so they can be reused (no re-download)...")
+    log.info("Indexing the ingested builds so they can be reused (no re-download)...",
+             extra=CONSOLE)
     snaps_by_id = {s.build_id: s for s in resticrepo.list_builds(cfg)}
     index = ContentIndex(_content_index_path(cfg))
     index.load()
@@ -796,13 +843,15 @@ def _build_is_ready(
     if not target_dir.is_dir():
         return False
     if build_id in _SESSION_BUILT:
+        log.info("Build %s was composed earlier in this session; reusing it", build_id)
         return True
     if buildcache.is_saved(cfg, build_id):
         rep.phase("saved")
         if buildcache.verify_sizes(records, target_dir, progress=rep.count_sink()):
             _SESSION_BUILT.add(build_id)  # verified once this session -> trust further reuse
+            log.info("Saved build %s passed the size check; reusing it", build_id)
             return True
-        print(f"Saved build {build_id} is out of date; rebuilding it.")
+        log.info(f"Saved build {build_id} is out of date; rebuilding it.", extra=CONSOLE)
         rep.phase("rebuild")
     return False
 
@@ -834,34 +883,36 @@ def _reconstruct_build(
 
     # Decide where every manifest file comes from, trusting nothing by path: the
     # live install (SHA-1 verified), the content index, or a download.
-    print("Planning the launch build (live install / store / download)...")
+    log.info("Planning the launch build (live install / store / download)...", extra=CONSOLE)
     rep.phase("scan")
     reuse_by_snap, to_download, from_seed = _plan_sources(cfg, records, rep, cancel)
     reused = sum(len(v) for v in reuse_by_snap.values())
-    print(
-        f"{from_seed} from live install, {reused} from the store, "
-        f"{len(to_download)} to download."
+    log.info(
+        "%d from live install, %d from the store, %d to download.",
+        from_seed, reused, len(to_download), extra=CONSOLE,
     )
 
     extra_dirs: list[Path] = []
     if to_download:
-        print(f"Downloading {len(to_download)} file(s) not in the store...")
+        log.info(f"Downloading {len(to_download)} file(s) not in the store...", extra=CONSOLE)
         download_dir = _prepare_dir(work / f"download_{build.path_id}_{run}")
         try:
             _download_and_store(
                 cfg, build, records, to_download, download_dir, rep=rep, cancel=cancel
             )
-        except BaseException:
+        except BaseException as exc:
             # On a cancel (or any download error) don't leave a partial download
             # dir. Say so: deleting gigabytes is not instant, and the line would
             # otherwise still read "Downloading 63%" while nothing downloads.
+            log.info("Download stopped (%s); removing the partial download",
+                     type(exc).__name__)
             rep.phase("cleanup")
             _force_rmtree(download_dir)
             raise
         extra_dirs.append(download_dir)
 
     if reuse_by_snap:
-        print(f"Restoring {reused} file(s) from the store (no download)...")
+        log.info(f"Restoring {reused} file(s) from the store (no download)...", extra=CONSOLE)
         rep.phase("restore")
         reuse_dir = _prepare_dir(work / f"reuse_{build.path_id}_{run}")
         snaps = list(reuse_by_snap.items())
@@ -884,6 +935,12 @@ def _reconstruct_build(
                     # rewrites anyway: use whatever we have (the restored copy, else
                     # the live install's), and skip it entirely if neither exists.
                     if not _is_runtime_log(record.path):
+                        log.error(
+                            "Restore from snapshot %s gave %s for %s (expected %d bytes)",
+                            snap,
+                            f"{src.stat().st_size} bytes" if src.is_file() else "no file",
+                            record.path, record.size,
+                        )
                         raise RuntimeError(
                             f"Restore from the store failed for {record.path!r} "
                             f"(missing or wrong size). The store snapshot may be "
@@ -902,11 +959,11 @@ def _reconstruct_build(
 
     rep.phase("compose")
     _prepare_dir(target_dir)  # wipe any stale/partial cached build, then compose fresh
-    print("Composing launch build...")
+    log.info("Composing launch build...", extra=CONSOLE)
     count = compose.compose_launch_build(
         cfg, records, extra_dirs, target_dir, progress=rep.pct_sink()
     )
-    print(f"Materialised {count} files into {target_dir}")
+    log.info(f"Materialised {count} files into {target_dir}", extra=CONSOLE)
 
     # The download/restore sources are no longer needed; drop them (the composed
     # build holds independent hard links). This used to run after the line had
@@ -932,11 +989,34 @@ def _runasdate_when(stamp: replay.ReplayStamp | None, build: buildmap.Build) -> 
     a wrong year (a non-Gregorian locale) would otherwise be used verbatim and the
     old build would reject it."""
     when = stamp.value if stamp else (build.valid_from or datetime.now())
+    source = "the replay's time" if stamp else (
+        "the build's start" if build.valid_from else "the current time"
+    )
     if build.valid_from and when < build.valid_from:
         when = build.valid_from
+        source += ", moved up to the build's start"
     if build.valid_to and when > build.valid_to:
         when = build.valid_to
+        source += ", moved back to the build's end"
+    log.info("RunAsDate date: %s (%s)", f"{when:%Y-%m-%d %H:%M:%S}", source)
     return when
+
+
+def _log_watch_start(cfg: Config, replay_path: Path, no_launch: bool) -> None:
+    """One line naming what is about to be played. Diagnostic only: whatever it
+    can't read is left out, and the flow below still raises its own errors."""
+    try:
+        version = replay.read_version(replay_path)
+    except Exception:  # noqa: BLE001
+        version = "unreadable"
+    try:
+        log.info(
+            "Watch replay %s: match %s, replay version %s, installed version %s%s",
+            replay_path.name, replay.read_match_id(replay_path), version,
+            launch.installed_game_version(cfg), " (no launch)" if no_launch else "",
+        )
+    except Exception:  # noqa: BLE001
+        log.info("Watch replay %s", replay_path.name)
 
 
 def watch_replay(
@@ -963,6 +1043,7 @@ def watch_replay(
     """
     rep = progress.Reporter(report)
     rep.phase("check")
+    _log_watch_start(cfg, Path(replay_path), no_launch)
     if not no_launch and launch.is_game_running():
         raise RuntimeError(
             "Age of Empires IV (RelicCardinal.exe) is already running. "
@@ -998,13 +1079,17 @@ def watch_replay(
             # what to subscribe to. Strictly decoration — the refusal below is
             # already decided, and a lookup that fails just leaves the
             # identifiers in place.
+            log.warning("Replay needs %d mod(s) that are not installed (of %d it uses)",
+                        len(absent), len(needed_mods))
             names: dict[str, modnames.ModName] = {}
-            with contextlib.suppress(Exception):
+            try:
                 names = modnames.lookup(
                     [req.guid for req in absent],
                     replaymods.player_steam_ids(replay_path),
                     match_id=replay.read_match_id(Path(replay_path)),
                 )
+            except Exception:  # noqa: BLE001 - names are decoration; the refusal stands
+                log.info("Could not look up the missing mods' names", exc_info=True)
             raise RuntimeError(
                 "This replay was recorded with mod content that is not installed: "
                 + modnames.describe_inline(absent, names)
@@ -1015,17 +1100,18 @@ def watch_replay(
                 + " Playing without it would not reproduce the match."
             )
         listed = ", ".join(req.name for req in needed_mods)
-        print(f"Replay uses mod content: {listed}. Keeping your mods enabled.")
+        log.info(f"Replay uses mod content: {listed}. Keeping your mods enabled.", extra=CONSOLE)
 
     # Fast path: a replay recorded on the build that is currently installed needs
     # no download or reconstruction — play it straight on the live install (no
     # RunAsDate either, since a current build has no expired date check).
     if _is_current_build(cfg, replay_path):
-        print("Replay matches the installed build; playing it directly (no reconstruction).")
+        log.info("Replay matches the installed build; playing it directly (no reconstruction).",
+                 extra=CONSOLE)
         rep.phase("playback")
         playback = replay.copy_to_playback(replay_path, cfg.playback_dir)
         if no_launch:
-            print(f"Playback replay: {playback.path}")
+            log.info(f"Playback replay: {playback.path}", extra=CONSOLE)
             rep.clear()
             return
         if before_launch is not None:
@@ -1045,7 +1131,7 @@ def watch_replay(
 
     build = _build_for_replay(cfg, replay_path, stamp)
     label = stamp.text if stamp else f"version {replay.read_version(replay_path)}"
-    print(f"Replay {label} -> build {build.name} ({build.build_id})")
+    log.info(f"Replay {label} -> build {build.name} ({build.build_id})", extra=CONSOLE)
 
     rep.phase("manifest")
     manifests_dir = _work_dir(cfg) / f"manifests_{build.path_id}"
@@ -1057,12 +1143,13 @@ def watch_replay(
     records = manifest.parse_manifest(manifest_path)
     if not records:
         raise RuntimeError(f"No file records parsed from manifest: {manifest_path}")
+    log.info("Manifest for build %s: %d files", build.build_id, len(records))
 
     # Reuse the composed build if it's cached this session or a verified saved one;
     # otherwise build it into the stable per-build cache directory.
     target_dir = buildcache.build_dir(cfg, build.build_id)
     if _build_is_ready(cfg, build.build_id, target_dir, records, rep):
-        print(f"Reusing cached build at {target_dir} (no rebuild).")
+        log.info(f"Reusing cached build at {target_dir} (no rebuild).", extra=CONSOLE)
     else:
         _reconstruct_build(cfg, build, records, target_dir, rep, cancel=cancel)
         _SESSION_BUILT.add(build.build_id)
@@ -1071,8 +1158,8 @@ def watch_replay(
     playback = replay.copy_to_playback(replay_path, cfg.playback_dir, build.replay_version_override)
 
     if no_launch:
-        print(f"--no-launch set. Build left at: {target_dir}")
-        print(f"Playback replay: {playback.path}")
+        log.info(f"--no-launch set. Build left at: {target_dir}", extra=CONSOLE)
+        log.info(f"Playback replay: {playback.path}", extra=CONSOLE)
         rep.clear()
         return
 

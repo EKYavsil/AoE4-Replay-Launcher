@@ -29,11 +29,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 
 from . import nethttp, ratelimit
+
+log = logging.getLogger(__name__)
 
 _UA = "aoe4-replay-launcher"
 _TIMEOUT = 20.0
@@ -309,6 +312,7 @@ def match_summary(match_id: int, profile_id: int | None = None) -> dict | None:
         headers={"User-Agent": _UA},
     )
     if status != 200:
+        log.warning("Match service lookup for match %s: HTTP %s", match_id, status)
         raise MatchLookupError(f"match history request failed (HTTP {status})")
     try:
         data = json.loads(body)
@@ -324,9 +328,13 @@ def match_summary(match_id: int, profile_id: int | None = None) -> dict | None:
         None,
     )
     if match is None:
+        log.info("Match service has no match %s", match_id)
         return None
     row = _match_row(match, _aliases(data), profile_id)
-    return row if row["game_id"] and row["_lobby"] else None
+    if not (row["game_id"] and row["_lobby"]):
+        log.info("Match service answered for match %s without usable details", match_id)
+        return None
+    return row
 
 
 def _community_games(profile_id: int) -> list[dict] | None:
@@ -421,8 +429,12 @@ def _official_games(profile_id: int) -> list[dict]:
                 # Stop and let the caller say why — the same call aoe4world makes
                 # when a rate limit interrupts a multi-request walk.
                 raise
+            log.info("Official match detail for %s: HTTP %d; row kept without details",
+                     listed.get("matchId"), exc.code)
             detail = {}
-        except (urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            log.info("Official match detail for %s failed (%s); row kept without details",
+                     listed.get("matchId"), exc)
             detail = {}
         try:
             game_id = int(listed.get("matchId") or 0)
@@ -477,9 +489,15 @@ def custom_games(profile_id: int) -> list[dict]:
     comparison.
     """
     rows: list[dict] | None = None
-    with contextlib.suppress(Exception):
+    try:
         rows = _community_games(profile_id)
+    except Exception as exc:  # noqa: BLE001 - the official API is the fallback
+        log.info("Custom games: the community API failed (%s: %s); trying the official one",
+                 type(exc).__name__, exc)
     if rows is None:
+        log.info("Custom games for profile %s: using the official match API", profile_id)
         rows = _official_games(profile_id)
+    else:
+        log.info("Custom games for profile %s: %d from the community API", profile_id, len(rows))
     rows.sort(key=lambda row: row["started_at"] or datetime.min, reverse=True)
     return rows

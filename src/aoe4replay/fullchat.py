@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import threading
 import time
@@ -25,6 +26,9 @@ from pathlib import Path
 
 from . import aoe4world, ratelimit, replaychat
 from .replaychat import ChatLog, ChatMessage
+
+# Not "log": the chat code below already uses that name for a ChatLog.
+_log = logging.getLogger(__name__)
 
 # Downloads running at once. Measured on 8-player FFA matches: 4 at a time took
 # 12 s where 2 at a time took 19 s over the same four matches, with no errors;
@@ -136,6 +140,8 @@ def load_full_chat(
                 # The brake has paused this server after a 429: not a gone file.
                 return "limited", None
             except Exception as exc:  # noqa: BLE001 - sorted into retry / gone below
+                _log.info("Chat replay for profile %s, attempt %d: %s: %s",
+                          pid, attempt + 1, type(exc).__name__, exc)
                 if not _retryable(exc):
                     return "gone", None
                 if attempt == len(RETRY_WAITS):
@@ -177,7 +183,8 @@ def load_full_chat(
                 else:
                     try:
                         log = replaychat.chat_log_from_bytes(data)
-                    except replaychat.ReplayChatError:
+                    except replaychat.ReplayChatError as exc:
+                        _log.info("Chat replay for profile %s can't be read: %s", pid, exc)
                         result.missing.append(pid)
                     else:
                         logs.append(log)
@@ -189,9 +196,17 @@ def load_full_chat(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     if cancelled() and (abandoned or not result.complete):
+        _log.info("Full chat for match %s: window closed before it finished", match_id)
         raise Cancelled
     result.messages = replaychat.merge_chat(logs)
     result.seconds = max(log.seconds for log in logs)
+    # Counts only: never the messages or who wrote them.
+    _log.info(
+        "Full chat for match %s: %d perspective(s) listed, %d read, %d gone, %d failed%s; "
+        "%d message(s)",
+        match_id, result.players, len(logs) - 1, len(result.missing), len(result.failed),
+        ", stopped by a rate limit" if result.rate_limited else "", len(result.messages),
+    )
     return result
 
 
@@ -236,10 +251,12 @@ def save(downloads_dir: Path, game_id: int, chat: FullChat) -> None:
         "missing": chat.missing,
         "seconds": chat.seconds,
     }
-    with contextlib.suppress(OSError):
+    try:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
+    except OSError:
+        _log.warning("Could not save the full chat of match %s", game_id, exc_info=True)
 
 
 def prune(downloads_dir: Path, alive: set[int]) -> None:

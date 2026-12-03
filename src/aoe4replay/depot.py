@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import shutil
 import subprocess
@@ -12,10 +13,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import steamqr, tools
+from . import applog, steamqr, tools
+from .applog import CONSOLE
 from .buildmap import Build
 from .config import Config
 from .manifest import parse_manifest
+
+log = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 4
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -32,14 +36,23 @@ class SteamAuthError(RuntimeError):
 
 
 # Substrings in DepotDownloader output that mean "the saved login is no good".
+# "access token was rejected" is the bundled build's message for an expired saved
+# login. The bare words "access token" are not used: the same build also prints
+# "Insufficient privileges to get access token for app {0}", which is about what
+# the account owns, not about the login, and must not wipe a working sign-in.
 _AUTH_FAIL_MARKERS = (
     "invalidpassword", "invalid password", "logon requires",
-    "access token", "two-factor", "auth code",
+    "access token was rejected", "two-factor", "auth code",
 )
 
 
 def _is_auth_failure(output: str) -> bool:
     return any(s in output.lower() for s in _AUTH_FAIL_MARKERS)
+
+
+def _is_rate_limited(output: str) -> bool:
+    low = output.lower()
+    return "ratelimit" in low or "rate limit" in low
 
 # Steam Guard prompt fingerprints (substrings, case-insensitive). These come
 # from the SteamKit2 / DepotDownloader build we ship and are verified against the
@@ -116,6 +129,9 @@ def steam_login(
     A throwaway manifest-only fetch forces the authentication. Raises on failure.
     """
     exe = tools.ensure_depotdownloader(cfg)
+    applog.add_secret(username)  # masked in every log line from here on
+    log.info("Steam sign-in started (account and password)")
+    began = time.monotonic()
     tmp = Path(tempfile.mkdtemp(prefix="aoe4login_"))
     args = [
         *_depot_args(cfg, build),
@@ -157,6 +173,8 @@ def steam_login(
             if kind is None:
                 continue
             handled = True
+            log.info("Steam Guard asks for: %s%s", kind,
+                     " (the previous code was rejected)" if incorrect else "")
             if kind == "confirm":
                 on_2fa("confirm", None, False)  # show "approve on your phone"; no input
                 continue
@@ -167,6 +185,7 @@ def steam_login(
             code = on_2fa(kind, email, incorrect)
             incorrect = False
             if not code:
+                log.info("Steam sign-in cancelled at the Steam Guard prompt")
                 proc.kill()
                 raise RuntimeError("Steam sign-in was cancelled.")
             proc.stdin.write((code + "\n").encode())
@@ -177,7 +196,11 @@ def steam_login(
         with contextlib.suppress(OSError):
             shutil.rmtree(tmp, ignore_errors=True)
     if proc.returncode != 0:
-        raise RuntimeError(_login_error(transcript))
+        message = _login_error(transcript)
+        log.warning("Steam sign-in failed after %.0f s (exit %s): %s",
+                    time.monotonic() - began, proc.returncode, message)
+        raise RuntimeError(message)
+    log.info("Steam sign-in succeeded after %.0f s", time.monotonic() - began)
 
 
 def steam_login_qr(
@@ -195,6 +218,9 @@ def steam_login_qr(
     Steam refreshes the challenge. ``on_approved`` fires once the scan succeeds.
     """
     exe = tools.ensure_depotdownloader(cfg)
+    log.info("Steam sign-in started (QR code)")
+    began = time.monotonic()
+    codes_shown = 0
     tmp = Path(tempfile.mkdtemp(prefix="aoe4qr_"))
     args = [
         *_depot_args(cfg, build),
@@ -225,6 +251,9 @@ def steam_login_qr(
             line.clear()
             matrix = asm.feed_line(raw)
             if matrix is not None:
+                codes_shown += 1
+                log.info("Steam sign-in QR code %s", "shown" if codes_shown == 1 else
+                         f"refreshed ({codes_shown})")
                 on_qr(matrix)
             text = raw.decode("utf-8", "replace").strip()
             if not text:
@@ -233,6 +262,8 @@ def steam_login_qr(
             m = _ACCOUNT_RE.search(text)
             if m:
                 account = m.group(1)
+                applog.add_secret(account)  # masked in every log line from here on
+                log.info("Steam sign-in QR approved")
                 if on_approved is not None:
                     on_approved()
         proc.wait()
@@ -240,7 +271,12 @@ def steam_login_qr(
         with contextlib.suppress(OSError):
             shutil.rmtree(tmp, ignore_errors=True)
     if proc.returncode != 0:
-        raise RuntimeError(_login_error(transcript))
+        message = _login_error(transcript)
+        log.warning("Steam QR sign-in failed after %.0f s (exit %s): %s",
+                    time.monotonic() - began, proc.returncode, message)
+        raise RuntimeError(message)
+    log.info("Steam QR sign-in finished after %.0f s (%s)", time.monotonic() - began,
+             "account found" if account else "no account name in the output")
     return account
 
 
@@ -334,7 +370,7 @@ def _run_capturing(
 def _fatal_download_error(output: str) -> str | None:
     """A non-transient DepotDownloader failure (retrying won't help), or None."""
     low = output.lower()
-    if "ratelimit" in low or "rate limit" in low:
+    if _is_rate_limited(low):
         return (
             "Steam is rate-limiting this account after too many attempts. "
             "Wait ~15-30 minutes, then try again."
@@ -375,21 +411,38 @@ def _run_with_retry(
     """
     exe = tools.ensure_depotdownloader(cfg)
     state_dir = str(_login_state_dir(cfg))  # reuse the remembered login written at sign-in
+    mode = "manifest" if "-manifest-only" in args else "files"
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled("Download cancelled.")
-        print(f"DepotDownloader attempt {attempt}/{_MAX_ATTEMPTS}")
-        returncode, output = _run_capturing(exe, args, progress, cancel, cwd=state_dir)
+        log.info("DepotDownloader attempt %d/%d", attempt, _MAX_ATTEMPTS, extra=CONSOLE)
+        began = time.monotonic()
+        try:
+            returncode, output = _run_capturing(exe, args, progress, cancel, cwd=state_dir)
+        except DownloadCancelled:
+            log.info("DepotDownloader (%s) cancelled after %.0f s", mode,
+                     time.monotonic() - began)
+            raise
+        elapsed = time.monotonic() - began
         if returncode == 0:
+            log.info("DepotDownloader (%s) finished in %.0f s", mode, elapsed)
             return
+        # The last lines it printed are the best clue to why; the account name in
+        # them is masked by the log filter.
+        log.warning("DepotDownloader (%s) exited with %s after %.0f s; last output:\n%s",
+                    mode, returncode, elapsed, "\n".join(output.splitlines()[-15:]))
         # Don't burn minutes retrying an error a retry can't fix (wrong/expired
         # login, no license, permission); fail fast with a clear reason.
         fatal = _fatal_download_error(output)
         if fatal:
             # An auth failure gets a distinct type so the GUI can clear the stale
             # saved login and reconnect, instead of looping the same silent failure.
-            if _is_auth_failure(output):
+            # Not while Steam is rate-limiting, though: the message already says to
+            # wait, and a login that is really stale is caught on the next try.
+            if _is_auth_failure(output) and not _is_rate_limited(output):
+                log.warning("Classified as a dead Steam login: %s", fatal)
                 raise SteamAuthError(fatal)
+            log.warning("Classified as not worth retrying: %s", fatal)
             raise RuntimeError(fatal)
         if attempt == _MAX_ATTEMPTS:
             tail = " ".join(output.strip().splitlines()[-3:])
@@ -397,10 +450,13 @@ def _run_with_retry(
                 f"DepotDownloader failed after {_MAX_ATTEMPTS} attempts. {tail}".strip()
             )
         delay = min(120, 30 * attempt)
-        print(f"DepotDownloader failed (likely transient Steam CDN); retrying in {delay}s...")
+        log.info("DepotDownloader failed (likely transient Steam CDN); retrying in %ds...",
+                 delay, extra=CONSOLE)
         if on_retry is not None:
-            with contextlib.suppress(Exception):
+            try:
                 on_retry(attempt + 1, _MAX_ATTEMPTS)
+            except Exception:  # noqa: BLE001 - a progress line must not stop the retry
+                log.debug("on_retry callback failed", exc_info=True)
         # Cancellable backoff: a cancel during the wait aborts immediately.
         if cancel is not None:
             if cancel.wait(delay):
@@ -446,13 +502,19 @@ def fetch_manifest(
     # and cause a permanent "no records" error (or a silently incomplete build).
     cached = next(iter(manifest_dir.rglob(expected)), None)
     if cached is not None and parse_manifest(cached):
+        log.info("Manifest %s for depot %s: using the cached copy", depot.manifest, depot.id)
         return cached
+    if cached is not None:
+        log.info("Cached manifest %s has no file records; fetching it again", depot.manifest)
 
+    log.info("Fetching manifest %s for depot %s (%s)", depot.manifest, depot.id,
+             "saved login" if getattr(cfg, "steam_username", "") else "QR sign-in")
     args = [*_depot_args(cfg, build), "-manifest-only", "-dir", str(manifest_dir), *_auth_args(cfg)]
     _run_with_retry(cfg, args, cancel=cancel, on_retry=on_retry)
 
     written = next(iter(manifest_dir.rglob(expected)), None)
     if written is None:
+        log.error("DepotDownloader finished but did not write %s", expected)
         raise FileNotFoundError(
             f"Expected manifest {expected!r} was not written to {manifest_dir} "
             f"(depot {depot.id}, manifest {depot.manifest})."
@@ -487,4 +549,6 @@ def download_files(
         "-filelist", str(filelist_path),
         *_auth_args(cfg),
     ]
+    log.info("Downloading %d file(s) of build %s with DepotDownloader",
+             len(file_list), build.build_id)
     _run_with_retry(cfg, args, progress, cancel, on_retry)

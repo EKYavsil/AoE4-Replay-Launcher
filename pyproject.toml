@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aoe4-replay-launcher"
-version = "1.10.2"
+version = "2.0.0"
 description = "Watch old Age of Empires IV replays by reconstructing the exact game build they were recorded on, with content-defined deduplication of build assets."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "pytest>=8",
     "ruff>=0.6",
     "babel>=2.12",  # only to regenerate the CLDR date table (scripts/gen_cldr.py)
 ]

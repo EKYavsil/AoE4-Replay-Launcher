@@ -8,12 +8,17 @@ gets committed. Relative paths are resolved against the project root.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import applog
+
+log = logging.getLogger(__name__)
 
 # Built-in defaults, mirrored by config.example.toml for documentation.
 _DEFAULTS: dict[str, dict[str, str]] = {
@@ -395,7 +400,14 @@ def _read_config_file(root: Path, explicit: Path | None) -> dict:
     for path in candidates:
         if path and path.is_file():
             with path.open("rb") as fh:
-                return tomllib.load(fh)
+                try:
+                    data = tomllib.load(fh)
+                except tomllib.TOMLDecodeError:
+                    log.error("Config file %s is not valid TOML", path.name, exc_info=True)
+                    raise
+            log.debug("Config read from %s", path.name)
+            return data
+    log.debug("No config file; using the defaults")
     return {}
 
 
@@ -421,6 +433,8 @@ def set_steam_username(root: Path, username: str) -> None:
     else:
         text = text.rstrip() + f"\n\n[steam]\n{line}\n"
     path.write_text(text, encoding="utf-8")
+    applog.add_secret(username)
+    log.info("Saved Steam account %s", "set" if username else "cleared")
 
 
 def set_path_overrides(root: Path, overrides: dict[str, str]) -> None:
@@ -445,6 +459,7 @@ def set_path_overrides(root: Path, overrides: dict[str, str]) -> None:
         else:
             text = f"[paths]\n{line}\n{text}"
     path.write_text(text, encoding="utf-8")
+    log.info("Saved path setting(s): %s", ", ".join(f"{k}={v}" for k, v in overrides.items()))
 
 
 def load(config_path: Path | None = None) -> Config:
@@ -475,6 +490,10 @@ def load(config_path: Path | None = None) -> Config:
         if steam_exe_cfg in ("", _OLD_DEFAULT_STEAM_EXE)
         else _resolve(root, steam_exe_cfg)
     )
+    username = str(data["steam"]["username"])
+    applog.add_secret(username)  # never written to a log in the clear
+    _log_resolved(root, documents, documents_cfg, steam_install, steam_install_cfg,
+                  steam_exe, bool(username))
     return Config(
         project_root=root,
         steam_install=steam_install,
@@ -484,7 +503,32 @@ def load(config_path: Path | None = None) -> Config:
         restic=_resolve(root, paths["restic"]),
         runasdate=_resolve(root, paths["runasdate"]),
         documents=documents,
-        steam_username=str(data["steam"]["username"]),
+        steam_username=username,
         app_id=app_id,
         default_depot=str(data["app"]["default_depot"]),
     )
+
+
+_last_resolved: tuple | None = None
+
+
+def _log_resolved(root, documents, documents_cfg, steam_install, steam_install_cfg,
+                  steam_exe, signed_in) -> None:
+    """The paths this run uses, once per process (and again only if they change:
+    the panel reloads the config after a sign-in)."""
+    global _last_resolved
+    with contextlib.suppress(Exception):
+        current = (root, documents, steam_install, steam_exe, signed_in)
+        if current == _last_resolved:
+            return
+        _last_resolved = current
+        log.info("Data root: %s", root)
+        log.info("Game documents: %s (%s; folder %s)", documents,
+                 "detected" if documents_cfg in ("", _OLD_DEFAULT_DOCUMENTS) else "configured",
+                 "exists" if documents.is_dir() else "missing")
+        log.info("Game install: %s (%s; folder %s)", steam_install,
+                 "detected" if steam_install_cfg in ("", _OLD_DEFAULT_STEAM_INSTALL)
+                 else "configured",
+                 "exists" if steam_install.is_dir() else "missing")
+        log.info("Steam: %s (%s); saved Steam login: %s", steam_exe,
+                 "found" if steam_exe.is_file() else "missing", "yes" if signed_in else "no")

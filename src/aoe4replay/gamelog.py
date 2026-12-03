@@ -54,12 +54,17 @@ ever err one way. The detector fires at most once per launch.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+
+from .applog import CONSOLE
+
+log = logging.getLogger(__name__)
 
 LOG_NAME = "warnings.log"
 
@@ -321,6 +326,7 @@ class ReplayEndWatcher:
     # -- thread body -------------------------------------------------------------
 
     def _pump(self) -> bool:
+        before = self._detector.state
         reset, lines = self._tail.poll()
         if reset:
             self._detector.reset()
@@ -328,13 +334,21 @@ class ReplayEndWatcher:
         for line in lines:
             if self._detector.feed(line):
                 ended = True
+        if self._detector.state != before:
+            # Only the state machine's steps, never the game's own log lines.
+            log.info("Replay-end watcher: %s -> %s%s", before, self._detector.state,
+                     " (the game log was rewritten)" if reset else "")
         return ended
 
     def _run(self) -> None:
+        log.info("Replay-end watcher started")
         try:
             self._watch()
         except Exception as exc:  # noqa: BLE001 - a watcher bug must never act
-            print(f"Replay-end watcher stopped ({exc}); the game is left as it is.")
+            log.warning("Replay-end watcher stopped (%s); the game is left as it is.", exc,
+                        extra=CONSOLE)
+            log.debug("Replay-end watcher failure", exc_info=True)
+        log.info("Replay-end watcher finished (state %s)", self._detector.state)
 
     def _watch(self) -> None:
         while not self._stop.wait(self.POLL):
@@ -356,17 +370,22 @@ class ReplayEndWatcher:
             return
         self._detector.consume()  # one shot, whatever happens next
 
-        print("Replay finished (the game returned to its main menu); closing the game.")
+        log.info("Replay finished (the game returned to its main menu); closing the game.",
+                 extra=CONSOLE)
         _call(self._on_end)
         if not _call(self._close_game):
-            print("Could not ask the game to close; it is left open.")
+            log.warning("Could not ask the game to close; it is left open.", extra=CONSOLE)
             _call(self._on_close_failed)
             return
+        asked = time.monotonic()
         if not self._stop.wait(self.CLOSE_WAIT):
             # Asked once, politely; never again and never by force. The game
             # may be showing its own prompt, or ignoring the request.
-            print("The game did not close after the request; it is left open.")
+            log.warning("The game did not close after the request; it is left open.",
+                        extra=CONSOLE)
             _call(self._on_close_failed)
+        else:
+            log.info("The game closed %.0f s after the request", time.monotonic() - asked)
 
 
 def _call(callback: Callable[[], object] | None) -> object:
@@ -377,5 +396,7 @@ def _call(callback: Callable[[], object] | None) -> object:
     try:
         return callback()
     except Exception as exc:  # noqa: BLE001 - a callback must not end the watch
-        print(f"Replay-end watcher: {getattr(callback, '__name__', 'callback')} failed ({exc}).")
+        log.warning("Replay-end watcher: %s failed (%s).",
+                    getattr(callback, "__name__", "callback"), exc, extra=CONSOLE)
+        log.debug("Replay-end watcher callback failure", exc_info=True)
         return None

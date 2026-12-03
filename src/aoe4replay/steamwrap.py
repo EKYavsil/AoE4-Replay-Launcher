@@ -12,6 +12,8 @@ import argparse
 import contextlib
 import ctypes
 import json
+import logging
+import math
 import os
 import shlex
 import subprocess
@@ -19,25 +21,42 @@ import sys
 import time
 from pathlib import Path
 
+from . import applog
+
+# Named outright: run as ``python -m aoe4replay.steamwrap`` (source installs) this
+# module is "__main__", which is outside the package logger and would lose every line.
+log = logging.getLogger("aoe4replay.steamwrap")
+
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _FALLBACK_LOG = Path(os.environ.get("TEMP", ".")) / "aoe4-replay-wrapper.log"
 _LOG_MAX_BYTES = 1_000_000  # rotate the log past ~1 MB; keep a single .1 backup
 
 
+def log_settings(dispatch_config: Path) -> dict:
+    """Where the wrapper process logs: ``wrapper.log`` beside its dispatch
+    config (the folder the launcher writes it to), ~1 MB with one backup."""
+    folder = Path(dispatch_config).parent
+    return {
+        "log_file": folder / "wrapper.log",
+        "max_bytes": _LOG_MAX_BYTES,
+        "backups": 1,
+        "crash_dir": folder,
+    }
+
+
 def _log(log_path: Path, line: str) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    # Every AoE4 launch goes through the dispatcher and appends here, so cap the
-    # file: once it passes ~1 MB roll it to wrapper.log.1 and start fresh. Rotation
-    # is best-effort so logging never breaks a launch.
-    with contextlib.suppress(OSError):
-        if log_path.exists() and log_path.stat().st_size >= _LOG_MAX_BYTES:
-            backup = log_path.with_suffix(log_path.suffix + ".1")
-            with contextlib.suppress(OSError):
-                if backup.exists():
-                    backup.unlink()
-                log_path.rename(backup)
-    with log_path.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    """Append a line to the wrapper log (through the central logger). Never raises.
+
+    Every AoE4 launch from Steam runs through here, including normal Play, so a
+    log that can't be written (folder gone, file locked, disk full) must never
+    stop the game from starting. It must not raise after the game has started
+    either: :func:`run_dispatch` would take that for an unusable request and
+    start the normal game as well. The file rolls to ``wrapper.log.1`` past
+    ~1 MB.
+    """
+    with contextlib.suppress(Exception):
+        applog.use_file(log_path, max_bytes=_LOG_MAX_BYTES, backups=1)
+        log.info("%s", line)
 
 
 def _quote_command(args: list[str]) -> str:
@@ -198,7 +217,25 @@ def _active_request(dispatch: dict, log_path: Path) -> dict | None:
         data = json.loads(request_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    expires_at = float(data.get("expires_at") or 0)
+    # The launcher always writes an object with a numeric expiry. Anything else
+    # (a damaged or hand-edited file) is dropped and normal Play goes ahead;
+    # raising here would fail every Steam launch until the launcher next opens.
+    if not isinstance(data, dict):
+        _log(log_path, f"active request is not an object: {request_path}")
+        with contextlib.suppress(OSError):
+            request_path.unlink()
+        return None
+    try:
+        expires_at = float(data.get("expires_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        expires_at = math.nan
+    if not math.isfinite(expires_at):
+        # Not a usable time, so whether it is still valid can't be told: treat it
+        # as stale rather than as never expiring.
+        _log(log_path, f"active request has an invalid expiry: {request_path}")
+        with contextlib.suppress(OSError):
+            request_path.unlink()
+        return None
     if expires_at and expires_at < time.time():
         _log(log_path, f"active request expired: {request_path}")
         with contextlib.suppress(OSError):
@@ -248,7 +285,8 @@ def run_dispatch(config_path: Path, steam_command: list[str] | None = None) -> i
 
     request = _active_request(dispatch, log_path)
     if request is not None:
-        _log(log_path, f"active request token={request.get('token')!r}")
+        # Not the token itself: it is what makes the request one-shot.
+        _log(log_path, "active replay request found")
         # A corrupt request (missing/invalid keys) must fall back to a normal launch,
         # never crash — otherwise even normal Steam Play would fail.
         try:
@@ -266,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dispatch")
     args, rest = parser.parse_known_args(argv)
     if args.dispatch:
+        applog.start("wrapper", **log_settings(Path(args.dispatch)))
         return run_dispatch(Path(args.dispatch), rest)
     if args.config:
         return run_config(Path(args.config), rest)

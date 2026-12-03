@@ -57,6 +57,13 @@ jobs:
           # Keep the bundled Velopack runtime in lockstep with the vpk CLI below.
           pip install "velopack==1.2.0"
 
+      # A release is only built from code that passes its tests. They run against
+      # the source tree (PYTHONPATH=src), exactly as in the Tests workflow.
+      - name: Run the tests
+        run: |
+          pip install "pytest>=8"
+          PYTHONPATH=src python -m pytest -q
+
       - name: Install Velopack CLI (vpk)
         run: |
           dotnet tool install -g vpk --version 1.2.0

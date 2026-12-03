@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import subprocess
@@ -22,10 +23,15 @@ import threading
 import time
 import urllib.error
 import webbrowser
+import zlib
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .config import Config
+
+# Not "log": this module uses that name for replay chat logs.
+_log = logging.getLogger(__name__)
 
 
 def _ensure_tcl_tk() -> None:
@@ -99,6 +105,7 @@ from . import (  # noqa: E402
     customgames,
     fullchat,
     launch,
+    logexport,
     modnames,
     nethttp,
     progress,
@@ -1026,8 +1033,21 @@ class VirtualListCanvas(tk.Frame):
 
 
 class Panel(ctk.CTk):
+    def report_callback_exception(self, exc, val, tb) -> None:  # Tk's own hook
+        """A Tk callback (a click, an ``after()`` job) raised. Tk only prints it
+        to a console, which the packaged app does not have, so it went nowhere;
+        record it, then let Tk do what it always did."""
+        with contextlib.suppress(Exception):
+            _log.error("Error in a window callback", exc_info=(exc, val, tb))
+        with contextlib.suppress(Exception):
+            super().report_callback_exception(exc, val, tb)
+
     def __init__(self, cfg: Config) -> None:
         super().__init__()
+        with contextlib.suppress(Exception):
+            _log.info("Panel opening: Tk %s, screen %dx%d, Tk scaling %.2f", tk.TkVersion,
+                      self.winfo_screenwidth(), self.winfo_screenheight(),
+                      float(self.tk.call("tk", "scaling")))
         self.cfg = cfg
         # 429 pauses outlive a restart (see ratelimit); a stale one is dropped here.
         ratelimit.configure(cfg.project_root / "data" / "rate-limits.json")
@@ -1179,22 +1199,25 @@ class Panel(ctk.CTk):
         self._cancel_visible = False
 
         # restore mods if a previous session was force-closed while a replay ran
-        with contextlib.suppress(Exception):
-            launch.recover_user_mods(self.cfg)
+        # Each step is best-effort: a failure is logged and the panel opens anyway.
+        def startup_step(name: str, step: Callable[[], object]) -> None:
+            try:
+                step()
+            except Exception:  # noqa: BLE001
+                _log.warning("Startup step failed: %s", name, exc_info=True)
+
+        startup_step("recover mods", lambda: launch.recover_user_mods(self.cfg))
         # if the app was moved/updated, re-point the persistent Steam shim at the live exe
-        with contextlib.suppress(Exception):
-            launch.heal_wrapper_paths(self.cfg)
+        startup_step("refresh the Steam shim path", lambda: launch.heal_wrapper_paths(self.cfg))
         # drop an orphaned replay request from a crashed session, so a stale request
         # can't make a later normal Play open the wrong (old) build
-        with contextlib.suppress(Exception):
-            launch._clear_active_replay_request(self.cfg)
+        startup_step("clear an old replay request",
+                     lambda: launch._clear_active_replay_request(self.cfg))
         # drop composed builds left over from previous sessions (keeps saved ones)
-        with contextlib.suppress(Exception):
-            buildcache.cleanup(self.cfg)
+        startup_step("build cache cleanup", lambda: buildcache.cleanup(self.cfg))
         # also sweep transient restore/download scratch dirs every launch — with the
         # build cache reconstructions are rarer, so they'd otherwise pile up
-        with contextlib.suppress(Exception):
-            service.clean_workspace(self.cfg)
+        startup_step("work folder cleanup", lambda: service.clean_workspace(self.cfg))
         self._keep_asked: set[str] = set()  # builds we've offered to keep this session
         # clean unsaved composed builds when the panel closes too (frees disk sooner;
         # buildcache.cleanup itself skips while a game is running)
@@ -1368,17 +1391,22 @@ class Panel(ctk.CTk):
                 account = service.steam_login_qr(self.cfg, on_qr, on_approved, cancel)
             except Exception as exc:  # noqa: BLE001 - report sign-in failures
                 error = str(exc)
+                if not cancel.is_set():
+                    _log.warning("QR sign-in failed", exc_info=True)
             if cancel.is_set():
+                _log.info("QR sign-in abandoned (dialog closed or switched to password)")
                 return  # dialog was closed or switched to password — ignore
             self.after(0, lambda: self._login_qr_done(error, account))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _login_render_qr(self, matrix) -> None:
-        with contextlib.suppress(Exception):
+        try:
             img = steamqr.render_image(matrix, scale=7).convert("RGB")
             self._qr_image = ctk.CTkImage(img, size=(img.width, img.height))
             self._qr_label.configure(image=self._qr_image, text="")
+        except Exception:  # noqa: BLE001 - the dialog may have closed meanwhile
+            _log.warning("Could not show the sign-in QR code", exc_info=True)
 
     def _login_qr_done(self, error: str | None, account: str | None) -> None:
         if not error:
@@ -1472,7 +1500,11 @@ class Panel(ctk.CTk):
                 service.steam_login(self.cfg, username, password, self._on_2fa, cancel)
             except Exception as exc:  # noqa: BLE001 - report sign-in failures
                 error = str(exc)
+                if not cancel.is_set():
+                    # The traceback holds code lines, never the password's value.
+                    _log.warning("Password sign-in failed", exc_info=True)
             if cancel.is_set():
+                _log.info("Password sign-in abandoned (dialog closed)")
                 return
             self.after(0, lambda: self._connect_done(error, username))
 
@@ -1531,6 +1563,7 @@ class Panel(ctk.CTk):
         self._connect_succeeded(username)
 
     def _connect_succeeded(self, username: str) -> None:
+        _log.info("Steam connected%s", "" if username else " (no account name to save)")
         if username:
             config.set_steam_username(self.cfg.project_root, username)  # for silent downloads
             self.cfg = config.load()
@@ -3620,6 +3653,7 @@ class Panel(ctk.CTk):
         )
 
     def _switch_tab(self, name: str) -> None:
+        _log.debug("Tab: %s", name)
         self._active_tab = name
         if name == "Saved builds":
             self._refresh_saved_builds()
@@ -3950,6 +3984,31 @@ class Panel(ctk.CTk):
         draw = ImageDraw.Draw(img)
         draw.line((m, m, s - m, s - m), fill=color, width=w)
         draw.line((s - m, m, m, s - m), fill=color, width=w)
+        return ctk.CTkImage(img.resize((size, size), Image.LANCZOS), size=(size, size))
+
+    def _export_glyph_image(
+        self, size: int = 16, stroke: float = 1.8, color: str = TEXT
+    ) -> ctk.CTkImage:
+        """The usual export mark (an arrow rising out of an open tray), drawn so it
+        matches the other drawn glyphs instead of depending on emoji fonts."""
+        from PIL import ImageDraw
+
+        ss = 4
+        s = size * ss
+        m = int(s * 0.12)
+        w = max(1, int(stroke * ss))
+        c = s // 2
+        head = int(s * 0.24)
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        tray_top = int(s * 0.52)
+        draw.line(
+            [(m, tray_top), (m, s - m), (s - m, s - m), (s - m, tray_top)],
+            fill=color, width=w, joint="curve",
+        )
+        draw.line((c, m, c, int(s * 0.68)), fill=color, width=w)
+        draw.line([(c - head, m + head), (c, m), (c + head, m + head)],
+                  fill=color, width=w, joint="curve")
         return ctk.CTkImage(img.resize((size, size), Image.LANCZOS), size=(size, size))
 
     def _header_nav_geometry(
@@ -4312,11 +4371,67 @@ class Panel(ctk.CTk):
                 pady=(22, 18)
             )
 
+        # Placed rather than packed, so it sits in the corner without adding height.
+        export_button = ctk.CTkButton(
+            shell, text="Export logs", width=124, height=30, font=self.font_meta,
+            image=self._export_glyph_image(), compound="left",
+            **theme.button_style("neutral"),
+        )
+        export_button.configure(command=lambda: self._export_logs(export_button))
+        export_button.place(relx=1.0, rely=1.0, anchor="se", x=-12, y=-12)
+
         window.update_idletasks()
+        # Text does not always shrink with the window scaling, so on some displays
+        # the content is taller than 720: grow downward until all of it shows.
+        need = window._reverse_window_scaling(window.winfo_reqheight())
+        room = window._reverse_window_scaling(window.winfo_screenheight() - 80)
+        height = max(720, min(need, room))
+        if height > 720:
+            window.geometry(f"560x{height}")
+            window.update_idletasks()
         x = self.winfo_rootx() + (self.winfo_width() - window.winfo_width()) // 2
         y = self.winfo_rooty() + (self.winfo_height() - window.winfo_height()) // 2
         window.geometry(f"+{x}+{y}")
         window.focus()
+
+    def _export_logs(self, button: ctk.CTkButton) -> None:
+        """Save every launcher, wrapper and game log into one zip the user picks."""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        desktop = Path.home() / "Desktop"
+        picked = filedialog.asksaveasfilename(
+            parent=self._info_window or self,
+            title="Save the logs",
+            defaultextension=".zip",
+            initialfile=f"AoE4ReplayLauncher-logs-{stamp}.zip",
+            initialdir=str(desktop if desktop.is_dir() else Path.home()),
+            filetypes=[("Zip archive", "*.zip")],
+        )
+        if not picked:
+            return
+        dest = Path(picked)
+        _log.info("Log export requested")
+        button.configure(state="disabled", text="Exporting…")
+
+        def done(error: Exception | None) -> None:
+            with contextlib.suppress(Exception):
+                button.configure(state="normal", text="Export logs")
+            if error is not None:
+                self._info("Export failed", f"The logs could not be saved.\n\n{error}")
+                return
+            # Show the new zip in Explorer, selected, ready to attach to a report.
+            with contextlib.suppress(OSError):
+                subprocess.Popen(["explorer", f"/select,{os.path.normpath(dest)}"])
+
+        def worker() -> None:
+            error: Exception | None = None
+            try:
+                logexport.export(self.cfg, dest, version=__version__)
+            except Exception as exc:  # noqa: BLE001 - reported in a dialog
+                error = exc
+                _log.warning("Exporting the logs failed", exc_info=True)
+            self.after(0, lambda: done(error))
+
+        threading.Thread(target=worker, name="log-export", daemon=True).start()
 
     def _close_info(self) -> None:
         if self._info_window is not None:
@@ -4451,6 +4566,8 @@ class Panel(ctk.CTk):
             try:
                 log = replaychat.read_chat_log(path)
             except Exception as exc:  # noqa: BLE001 - any unreadable file reads as "no chat"
+                _log.warning("Could not read the chat of %s: %s: %s",
+                             path.name, type(exc).__name__, exc)
                 detail = str(exc)
                 self.after(0, lambda: self._error(
                     "Chat unavailable",
@@ -4458,6 +4575,9 @@ class Panel(ctk.CTk):
                 ))
                 return
             full = fullchat.cached(downloads_dir, game_id) if game_id else None
+            # Counts only, never the messages.
+            _log.info("Chat opened for %s: %d message(s) in this replay%s", path.name,
+                      len(log.messages), ", full chat from the cache" if full else "")
             self.after(0, lambda: self._chat_modal(log, summary, game_id=game_id, full=full))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -4812,6 +4932,8 @@ class Panel(ctk.CTk):
                     except fullchat.Cancelled:
                         return
                     except Exception as exc:  # noqa: BLE001 - shown in the window, not raised
+                        _log.warning("Full chat for match %s failed: %s: %s",
+                                     game_id, type(exc).__name__, exc)
                         text = str(exc) or "the replay service couldn't be reached."
                         self.after(0, lambda: failed(text))
                         return
@@ -7273,6 +7395,15 @@ class Panel(ctk.CTk):
 
     @staticmethod
     def _api_error_text(exc: Exception, service: str = "aoe4world") -> str:
+        # Every search tab's worker turns its error into a message here, so this
+        # is where the error itself is recorded: expected ones (already logged
+        # where they happened) in a line, anything else with its traceback.
+        expected = (aoe4world.Aoe4WorldError, ratelimit.RateLimited, urllib.error.HTTPError)
+        with contextlib.suppress(Exception):
+            if isinstance(exc, expected):
+                _log.info("Request to %s failed: %s: %s", service, type(exc).__name__, exc)
+            else:
+                _log.warning("Request to %s failed", service, exc_info=exc)
         # A failed request must read as a failure, not as "no results found".
         if isinstance(exc, aoe4world.Aoe4WorldError):
             return str(exc)
@@ -7692,6 +7823,8 @@ class Panel(ctk.CTk):
             summaries.append(s)
         self._h2h_page_cache[page] = (summaries, len(games))
         self._h2h_total = total
+        _log.info("Head-to-head %s vs %s page %d: %d game(s), %d shown (total %s)",
+                  id1, id2, page, len(games), len(summaries), total)
         self.after(0, lambda: self._h2h_render_page(page))
 
     def _h2h_render_page(self, page: int) -> None:
@@ -7964,6 +8097,7 @@ class Panel(ctk.CTk):
 
     def _render_custom(self, pid: int, rows: list[dict]) -> None:
         if self._cg_profile != pid:
+            _log.debug("Custom games for %s arrived after a newer search; dropped", pid)
             return  # a newer search already took over
         self._set_custom_busy(False)
         self.c_refresh_btn.pack(side="right", padx=(10, 2), pady=1)
@@ -8114,6 +8248,8 @@ class Panel(ctk.CTk):
             summaries.append(s)
         self._pg_page_cache[page] = (summaries, len(games))
         self._pg_total = total
+        _log.info("Profile %s page %d: %d game(s) from aoe4world, %d shown (total %s)",
+                  pid, page, len(games), len(summaries), total)
         self.after(0, lambda: self._render_page(page))
 
     def _render_page(self, page: int) -> None:
@@ -8220,7 +8356,10 @@ class Panel(ctk.CTk):
         game_id = summary["game_id"]
         dest = self.cfg.downloads_dir / f"AgeIV_Replay_{game_id}.rec"
 
+        _log.info("Download requested: match %s", game_id)
+
         def worker() -> None:
+            began = time.monotonic()
             try:
                 ok = aoe4world.download_replay(
                     game_id,
@@ -8228,9 +8367,13 @@ class Panel(ctk.CTk):
                     dest,
                 )
             except Exception as exc:  # noqa: BLE001 - surface any download failure to the user
+                _log.warning("Download of match %s failed after %.0f s", game_id,
+                             time.monotonic() - began, exc_info=True)
                 message = str(exc)
                 self.after(0, lambda: self._download_error(btn, message))
                 return
+            _log.info("Download of match %s: %s (%.0f s)", game_id,
+                      "saved" if ok else "the replay has been deleted", time.monotonic() - began)
             if ok:
                 self._info_cache[game_id] = summary  # show its details in the list
                 # persist who was searched so the right player shows after a restart
@@ -8342,6 +8485,8 @@ class Panel(ctk.CTk):
                 counter += 1
             dest.write_bytes(data)
             added += 1
+        _log.info("Import: %d of %d replay(s) added%s", added, len(paths),
+                  "".join(f"\n  skipped {line}" for line in skipped))
         if added:
             self.refresh_downloads()
             self.status.configure(text=f"Added {added} replay(s).")
@@ -8378,7 +8523,15 @@ class Panel(ctk.CTk):
         cached = self._stamp_cache.get(key)
         if cached is not None:
             return cached
-        stamp = replay.read_timestamp_optional(path)
+        try:
+            stamp = replay.read_timestamp_optional(path)
+        except (OSError, EOFError, ValueError, zlib.error):
+            # Unreadable right now: a truncated or corrupt gzip, or a file another
+            # program holds open. Sorting must not fail on one file (it also runs
+            # while the window is being built, where a failure stops the app from
+            # opening), so place it by its file time, and don't cache that guess,
+            # so it moves to its real place once it can be read.
+            return datetime.fromtimestamp(st.st_mtime)
         value = stamp.value if stamp is not None else datetime.fromtimestamp(st.st_mtime)
         self._stamp_cache[key] = value
         return value
@@ -8578,19 +8731,25 @@ class Panel(ctk.CTk):
         return self.cfg.downloads_dir / ".search-context.json"
 
     def _load_search_context(self) -> dict:
-        with contextlib.suppress(Exception):
+        try:
             data = json.loads(self._search_context_path().read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
+        except FileNotFoundError:
+            pass  # nothing saved yet
+        except Exception:  # noqa: BLE001 - a broken file reads as empty
+            _log.warning("Could not read the saved search context", exc_info=True)
         return {}
 
     def _write_search_context(self, data: dict) -> None:
-        with contextlib.suppress(Exception):
+        try:
             path = self._search_context_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
             os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - a cache; the app works without it
+            _log.warning("Could not save the search context", exc_info=True)
 
     def _save_search_context(self, game_id: int, id1: int, id2: int) -> None:
         data = self._load_search_context()
@@ -8623,17 +8782,21 @@ class Panel(ctk.CTk):
         return d
 
     def _load_match_info(self) -> dict[int, dict]:
-        with contextlib.suppress(Exception):
+        try:
             raw = json.loads(self._match_info_path().read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 return {
                     int(k): self._decode_summary(v)
                     for k, v in raw.items() if k.isdigit() and isinstance(v, dict)
                 }
+        except FileNotFoundError:
+            pass  # nothing saved yet
+        except Exception:  # noqa: BLE001 - a broken file reads as empty (details refetched)
+            _log.warning("Could not read the saved match details", exc_info=True)
         return {}
 
     def _save_match_info(self) -> None:
-        with contextlib.suppress(Exception):
+        try:
             path = self._match_info_path()
             # snapshot the dict (a concurrent fetch may mutate it) before serialising
             data = {str(g): self._encode_summary(s) for g, s in list(self._info_cache.items())}
@@ -8641,6 +8804,8 @@ class Panel(ctk.CTk):
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
             os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - a cache; details are refetched without it
+            _log.warning("Could not save the match details", exc_info=True)
 
     def _prune_match_info(self, files: list[Path]) -> None:
         """Drop cached info + search context for replays whose file is gone, so
@@ -8696,10 +8861,17 @@ class Panel(ctk.CTk):
                 )
                 with self._match_service_slots:
                     summary = customgames.match_summary(game_id, side)
-        except Exception:  # noqa: BLE001 - failed, not "no such game": ask again later
+        except Exception as exc:  # noqa: BLE001 - failed, not "no such game": ask again later
             summary = None
             retry_in = INFO_RETRY_SECONDS
+            # A rate limit or a network error, not "no details": the row will
+            # read "No match details" all the same, so this is the only record.
+            _log.info("Details for match %s failed (%s: %s); asking again in %d s",
+                      game_id, type(exc).__name__, exc, INFO_RETRY_SECONDS)
         if not summary:
+            if retry_in == float("inf"):
+                _log.info("No details exist for match %s (neither aoe4world nor the match "
+                          "service knows it)", game_id)
             until = time.monotonic() + retry_in
 
             def forget() -> None:
@@ -8787,15 +8959,18 @@ class Panel(ctk.CTk):
         Play/Delete controls, via an event-driven registry watch — no polling: the
         watcher thread sleeps until Steam flips the value, then calls back here."""
         self._game_running = launch.steam_app_running(self.cfg.app_id)  # initial state
+        _log.info("Game is %s at startup", "running" if self._game_running else "not running")
         self._apply_action_lock()
 
         def on_change(running: bool) -> None:
             # Called from the watcher thread; hop to the UI thread to repaint.
             self.after(0, lambda r=running: self._on_game_state_change(r))
 
-        with contextlib.suppress(Exception):
+        try:
             self._game_watcher = launch.SteamRunWatcher(self.cfg.app_id, on_change)
             self._game_watcher.start()
+        except Exception:  # noqa: BLE001 - Play/Delete then only lock while we play
+            _log.warning("Game-running watch could not start", exc_info=True)
 
     def _on_game_state_change(self, running: bool) -> None:
         if running == self._game_running:
@@ -8813,14 +8988,18 @@ class Panel(ctk.CTk):
         try:
             path.unlink()
         except OSError as exc:
+            _log.warning("Could not delete replay %s: %s", path.name, exc)
             self._error("Delete failed", str(exc))
             return
+        _log.info("Deleted replay %s", path.name)
         self.refresh_downloads()
 
     def _play(self, path: Path) -> None:
         if self._playing:
             return
+        _log.info("Play requested: %s", path.name)
         if self._game_running or launch.is_game_running():
+            _log.info("Play refused: the game is already running")
             self._info(
                 "Game running", "Age of Empires IV is already running. Close it first."
             )
@@ -8831,9 +9010,12 @@ class Panel(ctk.CTk):
         # the one the CLI goes through; this exists so a refusal reads as a refusal
         # instead of arriving as a red "Playback failed" modal.
         absent: list[replaymods.ModRequirement] = []
-        with contextlib.suppress(Exception):
+        try:
             absent = replaymods.missing_for(self.cfg, path)
+        except Exception:  # noqa: BLE001 - watch_replay checks again, authoritatively
+            _log.warning("Mod check before Play failed", exc_info=True)
         if absent:
+            _log.info("Play refused: %d required mod(s) are not installed", len(absent))
             # Name them from what is already known locally — free, so the dialog
             # can open at once. Only a guid nobody has seen is worth a request,
             # and that one goes off the UI thread.
@@ -8849,6 +9031,7 @@ class Panel(ctk.CTk):
             return
         # Make sure we know where the game is installed (auto-detect, else ask).
         if not self._ensure_game_install():
+            _log.info("Play stopped: the game install was not found or chosen")
             return
         # Steam must be open and signed in to launch the game (for any build) —
         # check this before the connect dialog, otherwise (e.g. game not found)
@@ -8856,16 +9039,26 @@ class Panel(ctk.CTk):
         try:
             launch.ensure_steam_running(self.cfg)
         except Exception as exc:  # noqa: BLE001 - surface "open Steam" as a warning
+            _log.info("Play stopped: Steam is not ready (%s)", exc)
             self._info("Steam not running", str(exc))
             return
         # An old build installs the persistent Steam wrapper, which needs a one-time
         # Steam restart. Warn the user (the account picker may appear) before it runs.
         restart_warn = False
-        with contextlib.suppress(Exception):
-            restart_warn = (
-                not service._is_current_build(self.cfg, path)
-                and launch.wrapper_restart_pending(self.cfg)
-            )
+        setup_problem = None
+        try:
+            if not service._is_current_build(self.cfg, path):
+                setup_problem = launch.wrapper_setup_problem(self.cfg)
+                restart_warn = (
+                    setup_problem is None and launch.wrapper_restart_pending(self.cfg)
+                )
+        except Exception:  # noqa: BLE001 - only decides whether to warn first
+            _log.warning("Could not tell whether Steam needs a restart", exc_info=True)
+        if setup_problem:
+            # Said before the restart notice: the setup would be refused anyway.
+            _log.info("Play stopped: the Steam wrapper can't be set up here")
+            self._info("Can't set up replays", setup_problem)
+            return
         if restart_warn:
             if not self._confirm(
                 "Steam will restart once",
@@ -8874,7 +9067,9 @@ class Panel(ctk.CTk):
                 "continue.",
                 ok="Continue", cancel="Cancel",
             ):
+                _log.info("Play cancelled at the Steam restart notice")
                 return
+            _log.info("Steam restart accepted for the wrapper setup")
             # Do the one-time restart NOW — before the download/sign-in — off the UI
             # thread, then continue to the (possibly needed) sign-in and play.
             self._setup_wrapper_then_play(path)
@@ -8914,7 +9109,7 @@ class Panel(ctk.CTk):
 
         def worker() -> None:
             found = dict(names)
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception):  # modnames.lookup logs its own failures
                 found.update(
                     modnames.lookup(
                         [req.guid for req in absent],
@@ -8960,6 +9155,7 @@ class Panel(ctk.CTk):
             try:
                 launch.ensure_steam_wrapper(self.cfg)
             except Exception as exc:  # noqa: BLE001 - surface a restart failure
+                _log.warning("Steam wrapper setup failed", exc_info=True)
                 err = str(exc)
             self.after(0, lambda: self._wrapper_setup_done(path, err))
 
@@ -8989,6 +9185,7 @@ class Panel(ctk.CTk):
         """Auto-detected install missing? Let the user pick it (saved to config)."""
         if self._game_exe_at(self.cfg.steam_install):
             return True
+        _log.info("Game install not found at %s; asking the user", self.cfg.steam_install)
         self._info(
             "Find Age of Empires IV",
             "Couldn't locate your Age of Empires IV install automatically.\n\n"
@@ -9002,6 +9199,7 @@ class Panel(ctk.CTk):
             )
             return False
         if not self._game_exe_at(Path(picked)):
+            _log.info("Picked folder has no RelicCardinal.exe: %s", picked)
             self._info(
                 "Wrong folder",
                 "That folder doesn't contain the game (RelicCardinal.exe). Try again.",
@@ -9014,16 +9212,21 @@ class Panel(ctk.CTk):
     def _needs_steam_connection(self, path: Path) -> bool:
         if self.cfg.steam_username:  # already connected -> downloads are silent
             return False
-        with contextlib.suppress(Exception):
+        try:
             replay_version = replay.read_version(path)
             installed = launch.installed_game_version(self.cfg)
             if replay_version is not None and replay_version == installed:
                 return False  # current build -> no download -> no connection needed
+        except Exception:  # noqa: BLE001 - can't tell: fall through to the next check
+            _log.info("Could not compare the replay with the installed version", exc_info=True)
         # A build the user has saved locally plays with no download, so it needs no
         # Steam connection (offline / cached playback).
-        with contextlib.suppress(Exception):
+        try:
             if service.replay_build_is_saved_locally(self.cfg, path):
                 return False
+        except Exception:  # noqa: BLE001 - can't tell: ask for a connection to be safe
+            _log.info("Could not check for a locally saved build", exc_info=True)
+        _log.info("Play needs a Steam connection (an older build will be downloaded)")
         return True  # old / unknown build -> will download -> needs a connection
 
     def _start_play(self, path: Path, just_connected: bool = False) -> None:
@@ -9055,16 +9258,27 @@ class Panel(ctk.CTk):
             built = None
             cancelled = False
             auth_failed = False
+            began = time.monotonic()
             try:
                 built = service.watch_replay(
                     self.cfg, path, report=report, cancel=self._cancel_event,
                     before_launch=lambda: self._pause_notice_before_launch(path),
                 )
+                _log.info("Playback of %s finished after %.0f s (%s)", path.name,
+                          time.monotonic() - began,
+                          f"reconstructed build {built}" if built else "installed build")
             except service.DownloadCancelled:
                 cancelled = True  # user cancelled — not a failure, no error modal
+                _log.info("Playback of %s cancelled after %.0f s", path.name,
+                          time.monotonic() - began)
             except service.SteamAuthError:
                 auth_failed = True  # saved login expired — clear it and reconnect
+                _log.warning("Playback of %s stopped: the saved Steam login is no longer valid",
+                             path.name)
             except Exception as exc:  # noqa: BLE001 - report launch/build failures
+                # The modal shows the message; the log keeps the whole story.
+                _log.error("Playback of %s failed after %.0f s", path.name,
+                           time.monotonic() - began, exc_info=True)
                 error = str(exc)
             self.after(
                 0,
@@ -9098,10 +9312,12 @@ class Panel(ctk.CTk):
             return
         try:
             pauses = replaychat.read_pauses(path)
-        except Exception:  # noqa: BLE001 - a notice that can't be worked out is skipped
+        except Exception as exc:  # noqa: BLE001 - a notice that can't be worked out is skipped
+            _log.info("Pause check skipped: %s: %s", type(exc).__name__, exc)
             return
         if not pauses:
             return
+        _log.info("Match was paused %d time(s); showing the notice", len(pauses))
         answered = threading.Event()
 
         def ask() -> None:
@@ -9112,6 +9328,7 @@ class Panel(ctk.CTk):
                 )
                 if choice == "hide":
                     self._pause_notice_hidden = True
+                    _log.info("Pause notice hidden for this session")
             finally:
                 answered.set()  # either way the replay starts
 
@@ -9131,6 +9348,7 @@ class Panel(ctk.CTk):
         self._render_toolbar_notice()
 
     def _cancel_download(self) -> None:
+        _log.info("Cancel pressed")
         if self._cancel_event is not None:
             self._cancel_event.set()
         self._cancel_button.configure(state="disabled")  # stays a tiny ✕, just greyed
@@ -9397,8 +9615,10 @@ class Panel(ctk.CTk):
             ok="Remove", danger=True,
         ):
             return
-        with contextlib.suppress(Exception):
+        try:
             buildcache.delete_build(self.cfg, build_id)
+        except Exception:  # noqa: BLE001 - the list below shows what is still there
+            _log.warning("Removing saved build %s failed", build_id, exc_info=True)
         self._refresh_saved_builds()
 
     def _delete_all_replays(self) -> None:
@@ -9419,8 +9639,10 @@ class Panel(ctk.CTk):
             ok="Delete all", danger=True,
         ):
             return
-        with contextlib.suppress(Exception):
+        try:
             service.delete_all_replays(self.cfg)
+        except Exception:  # noqa: BLE001 - the list below shows what is still there
+            _log.warning("Deleting all replays failed", exc_info=True)
         self.refresh_downloads()
 
     def _factory_reset(self) -> None:
@@ -9451,6 +9673,7 @@ class Panel(ctk.CTk):
         try:
             service.factory_reset(self.cfg)
         except Exception as exc:  # noqa: BLE001 - report instead of crashing the UI
+            _log.error("Factory reset failed", exc_info=True)
             error = str(exc)
         self.after(0, lambda: self._factory_reset_done(error))
 
@@ -9477,12 +9700,17 @@ class Panel(ctk.CTk):
         args = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
         self._cancel_window_resize()
         _release_single_instance()  # drop the mutex first so the new instance isn't blocked
-        with contextlib.suppress(Exception):
+        try:
             subprocess.Popen(args)
+            _log.info("Restarting the app after the factory reset")
+        except Exception:  # noqa: BLE001 - this window still closes; the user reopens it
+            _log.error("Could not start a new instance after the factory reset",
+                       exc_info=True)
         with contextlib.suppress(Exception):
             self.destroy()
 
     def _on_close(self) -> None:
+        _log.info("Window closing%s", " during a replay or download" if self._playing else "")
         self._cancel_window_resize()
         self._hide_roster_tip()  # and its pointer check
         if self._notice_spin_job is not None:  # and the progress marker's timer
@@ -9501,8 +9729,10 @@ class Panel(ctk.CTk):
         # Don't clean while a play/reconstruction is active — its build dir is in
         # use (and a game may be running); startup cleanup catches it next time.
         if not self._playing:
-            with contextlib.suppress(Exception):
+            try:
                 buildcache.cleanup(self.cfg)
+            except Exception:  # noqa: BLE001 - startup cleanup tries again
+                _log.warning("Build cache cleanup on close failed", exc_info=True)
         self.destroy()
 
     def _play_finished(
@@ -9529,9 +9759,11 @@ class Panel(ctk.CTk):
             # The saved Steam login expired/was rejected. Clear it and open the
             # connect dialog straight away (instead of a "press Play again" notice),
             # then retry the same replay automatically once reconnected.
-            with contextlib.suppress(Exception):
+            try:
                 config.set_steam_username(self.cfg.project_root, "")
                 self.cfg = config.load()
+            except Exception:  # noqa: BLE001 - the reconnect dialog still opens
+                _log.warning("Could not clear the expired Steam login", exc_info=True)
             self.status.configure(text="Steam login expired — reconnect to continue.")
             if path is not None:
                 self._prompt_steam_login(
@@ -9566,12 +9798,16 @@ class Panel(ctk.CTk):
             "instantly next time — no rebuilding.",
             ok="Save", cancel="Not now",
         )
+        _log.info("Keep build %s offered (%d bytes): %s", build_id, size,
+                  "saved" if keep else "not now")
         if not keep:
             return
-        with contextlib.suppress(Exception):
+        try:
             buildcache.mark_saved(self.cfg, build_id)
             self.status.configure(text=f"Saved {build_id} for instant replays.")
             self._refresh_saved_builds()
+        except Exception:  # noqa: BLE001
+            _log.warning("Saving build %s failed", build_id, exc_info=True)
 
     # ---- auto-update (Velopack) ------------------------------------------
 
@@ -9586,9 +9822,15 @@ class Panel(ctk.CTk):
 
             mgr = velopack.UpdateManager(velopack.GithubSource(INFO_GITHUB_URL, None, False))
             info = mgr.check_for_updates()
-        except Exception:  # noqa: BLE001 - an update check must never break startup
+        except ImportError:
+            _log.info("Update check skipped: not a packaged install")
+            return
+        except Exception as exc:  # noqa: BLE001 - an update check must never break startup
+            # Also what a source run or the legacy build raises; not necessarily a fault.
+            _log.info("Update check skipped or failed: %s: %s", type(exc).__name__, exc)
             return
         if not info:
+            _log.info("Update check: this is the latest version (%s)", __version__)
             return
         self.after(0, lambda: self._offer_update(mgr, info))
 
@@ -9597,6 +9839,7 @@ class Panel(ctk.CTk):
         with contextlib.suppress(Exception):
             version = str(info.target_full_release.version)
         label = f" ({version})" if version else ""
+        _log.info("Update available: %s (running %s)", version or "?", __version__)
         if not self._confirm(
             "Update available",
             f"A new version{label} of AoE4 Replay Launcher is available.\n\n"
@@ -9604,7 +9847,9 @@ class Panel(ctk.CTk):
             "app itself is updated. Update now?",
             ok="Update", cancel="Later",
         ):
+            _log.info("Update postponed by the user")
             return
+        _log.info("Update accepted; downloading")
         threading.Thread(target=lambda: self._run_update(mgr, info), daemon=True).start()
 
     def _run_update(self, mgr, info) -> None:
@@ -9618,8 +9863,10 @@ class Panel(ctk.CTk):
             self.after(0, lambda: self.status.configure(text="Downloading update…"))
             mgr.download_updates(info, progress)
             self.after(0, lambda: self.status.configure(text="Installing update…"))
+            _log.info("Update downloaded; installing and restarting")
             mgr.apply_updates_and_restart(info)  # exits and relaunches the new version
         except Exception as exc:  # noqa: BLE001
+            _log.error("Update failed", exc_info=True)
             self.after(0, lambda e=exc: self._error(
                 "Update failed",
                 f"The update could not be applied:\n{e}\n\nYou can still download the "
@@ -9646,8 +9893,10 @@ def _acquire_single_instance(name: str = "AoE4ReplayLauncher_SingleInstance") ->
         handle = kernel32.CreateMutexW(None, False, name)
         already = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
     except Exception:  # noqa: BLE001 - never block startup on a lock check failure
+        _log.warning("Single-instance check failed; opening anyway", exc_info=True)
         return True
     if not handle:
+        _log.warning("Single-instance lock could not be created; opening anyway")
         return True
     if already:
         return False
@@ -9673,6 +9922,7 @@ def run(cfg: Config) -> None:
     if sys.version_info < (3, 12):
         import ctypes
 
+        _log.error("Python %s is too old; 3.12 or newer is needed", sys.version.split()[0])
         ctypes.windll.user32.MessageBoxW(
             0,
             "AoE4 Replay Launcher needs Python 3.12 or newer.\n\n"
@@ -9686,6 +9936,7 @@ def run(cfg: Config) -> None:
     if not _acquire_single_instance():
         import ctypes
 
+        _log.info("Another panel is already open; this one closes")
         ctypes.windll.user32.MessageBoxW(
             0,
             "AoE4 Replay Launcher is already running.\n\n"
@@ -9699,6 +9950,8 @@ def run(cfg: Config) -> None:
     except Exception:  # noqa: BLE001 - last resort so a startup failure isn't silent
         import ctypes
         import traceback
+
+        _log.critical("The panel stopped with an error", exc_info=True)
 
         message = (
             "AoE4 Replay Launcher couldn't start.\n\n"
