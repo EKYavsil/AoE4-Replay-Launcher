@@ -23,7 +23,7 @@ import customtkinter as ctk
 
 from .. import aoe4world
 from .. import ui_theme as theme
-from . import END, TAB_NAME, YEAR, history, is_active, render, stats, year_match
+from . import END, TAB_NAME, YEAR, history, is_active, render, saved, stats, year_match
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from ..panel import Panel
 
 _log = logging.getLogger(__name__)
-SETTINGS_FILE = "recap-2026.json"
+SETTINGS_FILE = saved.NOTICE_FILE
 POSTER = Path(__file__).with_name("assets") / "notice.webp"
 _POSTER_WIDTH = 760
 # The window's own close button dismisses it, so there is no Close here.
@@ -50,8 +50,9 @@ _SAVE_LABEL = f"Download {YEAR} Recap"
 _REPLAY_LABELS = {
     "normal": "Download Game of the Year",
     "loading": "Downloading…",
-    "downloaded": "Game of the Year downloaded",
+    "downloaded": "Play Game of the Year",
 }
+_ICON_SIZE = (26, 26)
 
 
 def _settings_path(panel: Panel) -> Path:
@@ -245,7 +246,13 @@ class RecapTab:
         self._recap: stats.Recap | None = None
         self._profile_id: int | None = None
         self._images: tuple[Image.Image, ...] = ()
+        # Known for a fresh recap and for one kept from an earlier start alike.
+        self._name = ""
+        self._year: saved.YearMatch | None = None
+        self._fetching_year = False
         self._fit_job: str | None = None
+        # Keeps two recaps finishing close together from writing at once.
+        self._store_lock = threading.Lock()
 
         self.search_bar = ctk.CTkFrame(parent, height=90, **theme.panel_style(strong=True))
         bar = self.search_bar
@@ -271,15 +278,21 @@ class RecapTab:
         self.replay_btn = ctk.CTkButton(
             bar,
             text=_REPLAY_LABELS["normal"],
-            image=panel._asset_image("theme/icon-download-section.png", (26, 26)),
+            image=panel._asset_image("theme/icon-download-section.png", _ICON_SIZE),
             compound="left",
             width=290,
             height=48,
             font=panel.font_bold,
-            command=self.download_year_match,
+            command=self.replay_clicked,
             **theme.button_style("primary"),
         )
-        self.replay = _ReplayButton(self.replay_btn)
+        self.replay = _ReplayButton(
+            self.replay_btn,
+            icons={
+                "download": panel._asset_image("theme/icon-download-section.png", _ICON_SIZE),
+                "play": play_icon(),
+            },
+        )
         for control in (self.entry, self.search_btn, self.save_btn, self.replay_btn):
             control.configure(height=48, corner_radius=0)
 
@@ -356,6 +369,7 @@ class RecapTab:
         self.large: LargePage | None = None
         self._page = 0
         self._show("hint")
+        self._restore()
 
     # ---- layout -------------------------------------------------------------
 
@@ -388,8 +402,7 @@ class RecapTab:
         show = (
             bool(self._images)
             and bool(self.viewer.winfo_manager())
-            and self._recap is not None
-            and self._recap.match_game is not None
+            and self._year is not None
             and not self.replay.deleted
         )
         if show and not self.replay_btn.winfo_manager():
@@ -496,6 +509,8 @@ class RecapTab:
         self._images = ()
         self._recap = None
         self._profile_id = profile_id
+        self._name = ""
+        self._year = None
         if self.large is not None and self.large.winfo_exists():
             self.large.destroy()
         self.hint.configure(text=f"Preparing the {YEAR} recap…\nA busy year can take a minute.")
@@ -536,6 +551,8 @@ class RecapTab:
                     )
                     recap = year_match.append_year_match(recap, matches.profile_id, summary)
                 images = render.render_cards(recap)
+                year = year_match_of(recap, matches.profile_id)
+                self._store(token, recap.name, images, year)
             except history.HistoryUnavailable as exc:
                 if token != self._token:
                     return
@@ -551,17 +568,65 @@ class RecapTab:
                 message = self.panel._api_error_text(exc)
                 self.panel.after(0, lambda: self._failed(token, message))
                 return
-            self.panel.after(0, lambda: self._loaded(token, matches.profile_id, recap, images))
+            self.panel.after(
+                0, lambda: self._loaded(token, matches.profile_id, recap, images, year)
+            )
 
         threading.Thread(target=worker, name="recap-load", daemon=True).start()
 
-    def _loaded(self, token: int, profile_id: int, recap: stats.Recap, images: tuple) -> None:
+    def _store(self, token: int, name: str, images: tuple, year: saved.YearMatch | None) -> None:
+        """Keep this recap for the next start, in place of the previous one."""
+        with self._store_lock:
+            if token != self._token:
+                return  # a newer search is on its way and will store its own
+            try:
+                saved.store(self.panel.cfg.project_root, name, images, year)
+            except Exception:  # noqa: BLE001 - the recap still shows, just isn't kept
+                _log.warning("Could not keep the recap pages", exc_info=True)
+
+    def _restore(self) -> None:
+        """Show the pages kept from the last recap, unless a search beat us to it."""
+        token = self._token
+        root = self.panel.cfg.project_root
+
+        def worker() -> None:
+            kept = saved.load(root)
+            if kept is not None:
+                self.panel.after(0, lambda: self._restored(token, kept))
+
+        threading.Thread(target=worker, name="recap-restore", daemon=True).start()
+
+    def _restored(self, token: int, kept: saved.Kept) -> None:
+        if token != self._token or self._busy:
+            return
+        self._images = kept.images
+        self._name = kept.name
+        self._year = kept.year_match
+        self._profile_id = kept.year_match.profile_id if kept.year_match else None
+        _log.info("Recap: %d kept page(s) shown", len(kept.images))
+        self.status.configure(text=f"{kept.name}'s {YEAR}")
+        self._sync_replay_button()
+        self._page = 0
+        self._show("viewer")
+        self.viewer.update_idletasks()
+        self.show_page(0)
+
+    def _loaded(
+        self,
+        token: int,
+        profile_id: int,
+        recap: stats.Recap,
+        images: tuple,
+        year: saved.YearMatch | None,
+    ) -> None:
         if token != self._token:
             return
         self._set_busy(False)
         self._profile_id = profile_id
         self._recap = recap
         self._images = images
+        self._name = recap.name
+        self._year = year
         _log.info("Recap for %s: %d page(s)", profile_id, len(images))
         if not images:
             self.status.configure(text=f"No games in {YEAR}")
@@ -569,8 +634,7 @@ class RecapTab:
             self._show("hint")
             return
         self.status.configure(text=f"{recap.name}'s {YEAR}")
-        if not self.panel._downloading:
-            self.replay.reset()
+        self._sync_replay_button()
         self._page = 0
         self._show("viewer")
         self.viewer.update_idletasks()
@@ -586,18 +650,15 @@ class RecapTab:
     # ---- actions ------------------------------------------------------------
 
     def save_pages(self) -> None:
-        if not self._images or self._recap is None:
+        if not self._images:
             return
         desktop = Path.home() / "Desktop"
-        safe_name = (
-            "".join(ch for ch in self._recap.name if ch.isalnum() or ch in "-_ ").strip()
-            or "player"
-        )
+        safe_name = zip_name_part(self._name)
         picked = filedialog.asksaveasfilename(
             parent=self.panel,
             title="Save the recap pages",
             defaultextension=".zip",
-            initialfile=f"AoE4-{YEAR}-Recap-{safe_name}.zip",
+            initialfile=f"AoE4-{YEAR}-Recap{'-' + safe_name if safe_name else ''}.zip",
             initialdir=str(desktop if desktop.is_dir() else Path.home()),
             filetypes=[("Zip archive", "*.zip")],
         )
@@ -627,18 +688,91 @@ class RecapTab:
 
         threading.Thread(target=worker, name="recap-save", daemon=True).start()
 
+    def year_match_path(self) -> Path | None:
+        """Where the Download flow saves the Game of the Year's replay."""
+        if self._year is None:
+            return None
+        return self.panel.cfg.downloads_dir / f"AgeIV_Replay_{self._year.game_id}.rec"
+
+    def _sync_replay_button(self) -> None:
+        """Offer Play when this recap's replay is already on disk, else Download."""
+        if self.panel._downloading:
+            return  # the running download sets the face when it ends
+        self.replay.reset()
+        path = self.year_match_path()
+        if path is not None and path.is_file():
+            self.panel._set_download_button_face(self.replay, "downloaded")
+
+    def replay_clicked(self) -> None:
+        if self.replay._download_complete:
+            path = self.year_match_path()
+            if path is not None and path.is_file():
+                self.panel._play(path)
+                return
+            # Removed since it was downloaded: fetch it again.
+            self.replay.reset()
+        self.download_year_match()
+
     def download_year_match(self) -> None:
-        recap, profile_id = self._recap, self._profile_id
-        if recap is None or recap.match is None or recap.match_game is None or profile_id is None:
+        year, recap = self._year, self._recap
+        if year is None or self._fetching_year or self.panel._downloading:
             return
-        opponent = recap.match.opponent_id
-        summary = aoe4world.match_summary(recap.match_game, profile_id, opponent or 0)
-        summary["_id1"], summary["_id2"] = profile_id, opponent
-        summary["_all_ids"] = [
-            profile_id,
-            *(p for p in aoe4world._player_ids(recap.match_game) if p != profile_id),
-        ]
+        if recap is not None and recap.match_game is not None:
+            summary = aoe4world.match_summary(
+                recap.match_game, year.profile_id, year.opponent_id or 0
+            )
+            self._download_year_match(year, summary)
+            return
+        # Kept from an earlier start: only the ids are on disk, so the match is
+        # fetched once more for the details the Downloads list shows.
+        self._fetching_year = True
+        self.panel._set_download_button_face(self.replay, "loading")
+        others = [pid for pid in year.player_ids if pid != year.profile_id]
+        second = year.opponent_id or (others[0] if others else None)
+        pair = (year.profile_id, second) if second is not None else None
+
+        def worker() -> None:
+            error = None
+            try:
+                summary = aoe4world.game_summary(year.game_id, pair, strict=True)
+            except Exception as exc:  # noqa: BLE001 - reported in a dialog
+                summary, error = None, self.panel._api_error_text(exc)
+            if summary is None and error is None:
+                error = "aoe4world no longer has this match."
+            self.panel.after(0, lambda: self._year_fetched(year, summary, error))
+
+        threading.Thread(target=worker, name="recap-year-match", daemon=True).start()
+
+    def _year_fetched(self, year: saved.YearMatch, summary: dict | None, error: str | None) -> None:
+        self._fetching_year = False
+        if year is not self._year:
+            return  # another recap is on screen now
+        with contextlib.suppress(Exception):
+            self.panel._set_download_button_face(self.replay, "normal")
+        if summary is None:
+            self.panel._error("Download failed", error or "")
+            return
+        self._download_year_match(year, summary)
+
+    def _download_year_match(self, year: saved.YearMatch, summary: dict) -> None:
+        summary["_id1"], summary["_id2"] = year.profile_id, year.opponent_id
+        summary["_all_ids"] = list(year.player_ids)
         self.panel._download(summary, self.replay, self.panel.notify)
+
+
+def year_match_of(recap: stats.Recap, profile_id: int) -> saved.YearMatch | None:
+    """The ids the Game of the Year button needs, from a freshly built recap."""
+    game = recap.match_game
+    game_id = game.get("game_id") if game is not None else None
+    if recap.match is None or type(game_id) is not int:
+        return None
+    others = (pid for pid in aoe4world._player_ids(game) if pid != profile_id)
+    return saved.YearMatch(game_id, profile_id, recap.match.opponent_id, (profile_id, *others))
+
+
+def zip_name_part(name: str) -> str:
+    """The player's name as it can stand in a file name."""
+    return "".join(ch for ch in name if ch.isalnum() or ch in "-_ ").strip()
 
 
 class LargePage(ctk.CTkToplevel):
@@ -710,12 +844,14 @@ class _ReplayButton:
     """Lets the shared download flow drive the Game of the Year's text button.
 
     The flow swaps the match rows' picture faces, which carry their own words,
-    and records the state on the button. Here that state becomes the label, and
-    a replay that is gone from the server hides the button instead of removing it.
+    and records the state on the button. Here that state becomes the label and
+    icon (Play once downloaded), and a replay that is gone from the server hides
+    the button instead of removing it.
     """
 
-    def __init__(self, button: ctk.CTkButton) -> None:
+    def __init__(self, button: ctk.CTkButton, icons: dict | None = None) -> None:
         object.__setattr__(self, "button", button)
+        object.__setattr__(self, "icons", icons or {})
         self.reset()
 
     def reset(self) -> None:
@@ -723,12 +859,18 @@ class _ReplayButton:
         object.__setattr__(self, "_download_complete", False)
         object.__setattr__(self, "_download_face_state", "normal")
         style = {**theme.button_style("primary"), "corner_radius": 0}
+        if "download" in self.icons:
+            style["image"] = self.icons["download"]
         self.button.configure(text=_REPLAY_LABELS["normal"], **style)
 
     def __setattr__(self, name: str, value) -> None:
         object.__setattr__(self, name, value)
         if name == "_download_face_state" and value in _REPLAY_LABELS:
-            self.button.configure(text=_REPLAY_LABELS[value])
+            options = {"text": _REPLAY_LABELS[value]}
+            icon = self.icons.get("play" if value == "downloaded" else "download")
+            if icon is not None:
+                options["image"] = icon
+            self.button.configure(**options)
 
     def configure(self, **options) -> None:
         options.pop("image", None)  # the rows' faces spell their own words
@@ -742,6 +884,27 @@ class _ReplayButton:
 
     def winfo_exists(self) -> bool:
         return bool(self.button.winfo_exists())
+
+
+def play_triangle(size: int = 26, colour=(255, 255, 255)) -> Image.Image:
+    """A right-pointing play mark, drawn large and scaled down for smooth edges."""
+    from PIL import Image as PILImage
+    from PIL import ImageDraw
+
+    big = size * 4
+    mark = PILImage.new("RGBA", (big, big), (0, 0, 0, 0))
+    inset = big * 0.2
+    left = inset + big * 0.06  # nudged right so the mark looks centred
+    ImageDraw.Draw(mark).polygon(
+        [(left, inset), (big - inset + big * 0.06, big / 2), (left, big - inset)],
+        fill=(*colour, 255),
+    )
+    return mark.resize((size, size), PILImage.LANCZOS)
+
+
+def play_icon() -> ctk.CTkImage:
+    mark = play_triangle(_ICON_SIZE[0] * 2)
+    return ctk.CTkImage(light_image=mark, dark_image=mark, size=_ICON_SIZE)
 
 
 def save_zip(images, dest: Path) -> None:

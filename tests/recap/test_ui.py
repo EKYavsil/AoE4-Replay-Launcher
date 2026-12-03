@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from PIL import Image
 
 from aoe4replay import panel, recap
-from aoe4replay.recap import ui
+from aoe4replay.recap import saved, ui
 
 
 def fake_panel(root):
@@ -152,7 +152,7 @@ def test_the_download_states_become_the_button_text():
     drive("loading", adapter)
     assert button.options["text"] == "Downloading…"
     drive("downloaded", adapter)
-    assert button.options["text"] == "Game of the Year downloaded"
+    assert button.options["text"] == "Play Game of the Year"
     assert adapter._download_complete
     # The rows' picture faces and their rounded corners never reach this button.
     assert "image" not in button.options
@@ -176,6 +176,98 @@ def test_a_deleted_replay_hides_the_button_until_the_next_recap():
     adapter.reset()
     assert not adapter.deleted
     assert button.options["text"] == "Download Game of the Year"
+
+
+def test_a_finished_download_swaps_the_icon_to_play():
+    button = FakeButton()
+    adapter = ui._ReplayButton(button, icons={"download": "arrow", "play": "triangle"})
+    assert button.options["image"] == "arrow"
+    drive("loading", adapter)
+    assert button.options["image"] == "arrow"
+    drive("downloaded", adapter)
+    assert button.options["image"] == "triangle"
+    adapter.reset()
+    assert button.options["image"] == "arrow"
+
+
+def test_the_play_mark_points_right():
+    mark = ui.play_triangle(40).getchannel("A")
+    width, height = mark.size
+    left = mark.crop((0, 0, width // 2, height)).histogram()[255:]
+    right_edge = mark.crop((width * 3 // 4, height // 2 - 1, width, height // 2 + 1))
+    assert sum(left) > 0 and right_edge.getbbox() is not None
+    assert mark.getpixel((width // 4 + 2, 3)) == 0  # top left stays clear
+
+
+class FakePanel:
+    def __init__(self, downloads_dir):
+        self.cfg = SimpleNamespace(downloads_dir=downloads_dir)
+        self._downloading = False
+        self.played = []
+        self._asset_image = lambda *a, **k: "face picture"
+
+    def _set_download_button_face(self, btn, state):
+        panel.Panel._set_download_button_face(self, btn, state)
+
+    def _play(self, path):
+        self.played.append(path)
+
+
+def year_tab(tmp_path, game_id=777):
+    year = saved.YearMatch(game_id, 1001, 3000, (1001, 3000)) if game_id else None
+    tab = SimpleNamespace(
+        panel=FakePanel(tmp_path),
+        replay=ui._ReplayButton(FakeButton()),
+        _year=year,
+        downloads=[],
+    )
+    tab.year_match_path = lambda: ui.RecapTab.year_match_path(tab)
+    tab.download_year_match = lambda: tab.downloads.append(True)
+    return tab
+
+
+def test_a_replay_already_on_disk_is_offered_for_play(tmp_path):
+    tab = year_tab(tmp_path)
+    ui.RecapTab._sync_replay_button(tab)
+    assert tab.replay.button.options["text"] == "Download Game of the Year"
+    (tmp_path / "AgeIV_Replay_777.rec").write_bytes(b"x")
+    ui.RecapTab._sync_replay_button(tab)
+    assert tab.replay.button.options["text"] == "Play Game of the Year"
+
+
+def test_a_running_download_keeps_its_face(tmp_path):
+    tab = year_tab(tmp_path)
+    tab.panel._downloading = True
+    (tmp_path / "AgeIV_Replay_777.rec").write_bytes(b"x")
+    ui.RecapTab._sync_replay_button(tab)
+    assert not tab.replay._download_complete
+
+
+def test_the_click_plays_once_downloaded_and_downloads_before(tmp_path):
+    tab = year_tab(tmp_path)
+    ui.RecapTab.replay_clicked(tab)
+    assert tab.downloads == [True] and tab.panel.played == []
+    replay_file = tmp_path / "AgeIV_Replay_777.rec"
+    replay_file.write_bytes(b"x")
+    ui.RecapTab._sync_replay_button(tab)
+    ui.RecapTab.replay_clicked(tab)
+    assert tab.panel.played == [replay_file]
+
+
+def test_a_replay_removed_after_download_is_fetched_again(tmp_path):
+    tab = year_tab(tmp_path)
+    replay_file = tmp_path / "AgeIV_Replay_777.rec"
+    replay_file.write_bytes(b"x")
+    ui.RecapTab._sync_replay_button(tab)
+    replay_file.unlink()
+    ui.RecapTab.replay_clicked(tab)
+    assert tab.panel.played == [] and tab.downloads == [True]
+    assert tab.replay.button.options["text"] == "Download Game of the Year"
+
+
+def test_no_game_id_means_no_replay_path(tmp_path):
+    tab = year_tab(tmp_path, game_id=None)
+    assert ui.RecapTab.year_match_path(tab) is None
 
 
 # --- the notice's choices and the tab's colours -------------------------------------

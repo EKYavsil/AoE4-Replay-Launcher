@@ -6,7 +6,8 @@ remove it, delete those two folders, the recap entry in
 packaging/AoE4-Replay-Launcher.spec, and the lines in panel.py marked "recap".
 
 Left in place, it still disappears on its own: the tab and the start-up notice
-are shown only before ``END`` on the user's own clock.
+are shown only before ``END`` on the user's own clock, and the first start after
+that removes the pages it kept in the data folder (see ``saved.forget``).
 """
 
 from __future__ import annotations

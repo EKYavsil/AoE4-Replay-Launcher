@@ -121,6 +121,7 @@ from . import (  # noqa: E402
 from . import (  # noqa: E402
     ui_theme as theme,
 )
+from .recap import saved as recap_saved  # noqa: E402  # recap
 from .recap import ui as recap_ui  # noqa: E402  # recap
 
 # ---- palette / glyphs -----------------------------------------------------
@@ -1341,6 +1342,10 @@ class Panel(ctk.CTk):
         threading.Thread(target=self._check_for_updates, daemon=True).start()
         if _RECAP_ON:  # recap
             self.after(1200, lambda: recap_ui.show_startup_notice(self))
+        else:  # recap: once the period is over, its kept pages go too
+            threading.Thread(
+                target=recap_saved.forget, args=(self.cfg.project_root,), daemon=True
+            ).start()
         self._start_game_watch()  # lock Play/Delete while AoE4 is open (registry watch)
         # Minimizing the window drops an open roster tip. The handler sees every
         # child's <Unmap> too (the toplevel's tag is on all of them), so it acts
