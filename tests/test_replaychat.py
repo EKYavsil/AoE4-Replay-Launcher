@@ -133,9 +133,9 @@ def test_a_malformed_chat_string_is_skipped_not_fatal() -> None:
 
 
 def test_non_ascii_names_and_emoji_survive() -> None:
-    records = [*_ticks(1, 9), _chat(1, "Cüno", "iyi oyunlar 🙂")]
+    records = [*_ticks(1, 9), _chat(1, "Zoë", "gg wp 🙂")]
     (line,) = parse_chat(_replay(records))
-    assert (line.name, line.text) == ("Cüno", "iyi oyunlar 🙂")
+    assert (line.name, line.text) == ("Zoë", "gg wp 🙂")
 
 
 def test_no_chat_is_an_empty_list() -> None:

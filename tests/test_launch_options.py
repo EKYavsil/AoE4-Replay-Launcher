@@ -31,7 +31,7 @@ def _prefix(folder: str) -> str:
 
 
 SHORT_PREFIX = _prefix("C:\\Tools\\launcher")
-LONG_PREFIX = _prefix("C:\\Users\\player\\OneDrive\\Masaüstü\\" + "very-long-folder-name\\" * 6)
+LONG_PREFIX = _prefix("C:\\Users\\player\\OneDrive\\Escritório\\" + "very-long-folder-name\\" * 6)
 
 
 @pytest.fixture
@@ -144,7 +144,7 @@ def test_sanitize_drops_wrapper_text_and_keeps_user_text():
 
 def test_size_counts_utf8_bytes():
     assert launch._launch_options_size("abc") == 3
-    assert launch._launch_options_size("Masaüstü") == 10
+    assert launch._launch_options_size("Escritório") == 11
 
 
 def test_message_names_the_size_and_a_short_folder():

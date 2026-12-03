@@ -148,7 +148,7 @@ def test_secret_is_stripped_before_use() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["", "ünïcödé çğş", "\x00\x01", "%s %d %%", pytest.param("a" * 100_000, id="100k")],
+    ["", "ünïcödé ñåø", "\x00\x01", "%s %d %%", pytest.param("a" * 100_000, id="100k")],
 )
 def test_redact_handles_any_text(text) -> None:
     assert isinstance(applog.redact(text), str)

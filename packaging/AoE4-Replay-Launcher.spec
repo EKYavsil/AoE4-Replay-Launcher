@@ -35,6 +35,7 @@ datas = collect_data_files("customtkinter")  # themes / fonts loaded at runtime
 datas += [
     (os.path.join(SRC, "assets"), "aoe4replay/assets"),
     (os.path.join(SRC, "cldr_datetime.json"), "aoe4replay"),
+    (os.path.join(SRC, "recap", "assets"), "aoe4replay/recap/assets"),  # recap
     (os.path.join(ROOT, "config.example.toml"), "seed_data"),
     (os.path.join(ROOT, "data", "aoe4-build-map.json"), "seed_data"),
     (os.path.join(ROOT, "data", "aoe4-manifest-history.json"), "seed_data"),

@@ -121,7 +121,7 @@ def test_a_program_that_cannot_start_is_named_first():
 
 
 def test_lengths_are_counted_in_utf16_units():
-    assert launch._win_len("Masaüstü") == 8
+    assert launch._win_len("Escritório") == 10
     assert launch._win_len("a\U0001F600b") == 4  # an emoji takes two units
 
 

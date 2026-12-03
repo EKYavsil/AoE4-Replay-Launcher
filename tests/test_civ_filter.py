@@ -1,5 +1,6 @@
 """The civilization filter on a player's games list."""
 
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -116,3 +117,7 @@ def test_every_civ_keeps_the_button_at_the_mode_buttons_width():
         assert too_wide == []
     finally:
         root.destroy()
+        # Collect the menu's Tk variable here, on this thread, so its cleanup
+        # never runs later inside another test's worker thread.
+        button = None
+        gc.collect()
