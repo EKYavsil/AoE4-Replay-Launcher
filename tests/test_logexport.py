@@ -414,3 +414,122 @@ def test_report_without_a_wrapper_folder(report_env, monkeypatch):
     monkeypatch.setattr(launch, "_steam_wrapper_root", missing)
     text = logexport.steam_report(report_env["cfg"])
     assert "not found: no LOCALAPPDATA" in text
+
+
+# --- masking ---------------------------------------------------------------------
+
+GAME_HEADER = (
+    "RelicCardinal started at 2026-01-01 10:00\r\n"
+    "RUN-OPTIONS [-dev -replay playback:r.rec]\r\n"
+    "USER [someone]\r\n"
+    "COMPUTER [SOMEONE-PC]\r\n"
+    "(I) [10:00:01] GAME -- Current Steam name is [PlayerOne]\r\n"
+)
+
+
+def test_mask_hides_the_game_header_fields():
+    out = logexport.mask_log(GAME_HEADER.encode()).decode()
+    assert "USER [<masked>]" in out and "COMPUTER [<masked>]" in out
+    assert "someone" not in out and "SOMEONE-PC" not in out
+    assert "RUN-OPTIONS [-dev -replay playback:r.rec]" in out  # other fields stay
+
+
+def test_mask_hides_user_folders_in_every_spelling():
+    raw = (
+        r"WORKING-DIR [C:\Users\someone\Games\build\]" "\n"
+        r"argv=['C:\\Users\\someone\\app.exe']" "\n"
+        r"c:\users\someone\onedrive\x.sga" "\n"
+        "C:/Users/someone/y\n"
+        r"C:\Users\Public\shared" "\n"
+    )
+    out = logexport.mask_log(raw.encode()).decode()
+    assert "someone" not in out
+    assert r"C:\Users\Public\shared" in out
+    assert out.count("\n") == raw.count("\n")
+
+
+def test_mask_hides_steam_names_found_in_the_game_logs(tmp_path):
+    warnings = tmp_path / "warnings.log"
+    warnings.write_bytes(GAME_HEADER.encode())
+    other = tmp_path / "network.txt"
+    other.write_bytes(b"peer playerone joined\nPLAYERONE left\n")
+    entries = [(warnings, "game/warnings.log"), (other, "game/LogFiles/s/network.txt")]
+    names = logexport.steam_names(entries)
+    assert names == {"PlayerOne"}
+    assert b"layerone" not in logexport.mask_log(other.read_bytes(), names).lower()
+    assert b"PlayerOne" not in logexport.mask_log(warnings.read_bytes(), names)
+
+
+def test_names_only_come_from_the_game_warnings(tmp_path):
+    panel = tmp_path / "panel.log"
+    panel.write_bytes(b"Current Steam name is [NotFromHere]\n")
+    assert logexport.steam_names([(panel, "launcher/panel.log")]) == set()
+
+
+def test_very_short_steam_names_are_not_masked(tmp_path):
+    warnings = tmp_path / "warnings.log"
+    warnings.write_bytes(b"Current Steam name is [Bo]\n")
+    assert logexport.steam_names([(warnings, "game/warnings.log")]) == set()
+
+
+def test_mask_hides_steam_ids_but_not_other_numbers():
+    raw = b"id 76561198000000001 seen; match 1234567890; long 9876561198000000001234\n"
+    out = logexport.mask_log(raw)
+    assert b"76561198000000001 " not in out and b"<steam-id>" in out
+    assert b"1234567890" in out
+    assert b"9876561198000000001234" in out  # part of a longer number
+
+
+def test_mask_keeps_bytes_that_are_not_utf8():
+    raw = b"path c:\\games\\Masa\xfcst\xfc\\x.sga ok\n"
+    assert logexport.mask_log(raw) == raw
+
+
+def test_mask_is_idempotent():
+    once = logexport.mask_log(GAME_HEADER.encode(), {"PlayerOne"})
+    assert logexport.mask_log(once, {"PlayerOne"}) == once
+
+
+def test_a_file_that_cannot_be_masked_is_left_out(tmp_path):
+    good = _write(tmp_path / "a.log", "fine\n")
+    bad = _write(tmp_path / "b.log", "secret\n")
+
+    def transform(data):
+        if b"secret" in data:
+            raise ValueError("boom")
+        return data
+
+    dest = tmp_path / "out.zip"
+    result = logexport.write_zip(
+        [(good, "launcher/a.log"), (bad, "launcher/b.log")], dest, transform=transform
+    )
+    with zipfile.ZipFile(dest) as zf:
+        assert zf.namelist().count("launcher/b.log") == 0
+        assert zf.read("launcher/a.log") == b"fine\n"
+        assert "launcher/b.log (could not be masked)" in zf.read("export-info.txt").decode()
+    assert result.files == 1
+
+
+def test_export_masks_what_goes_into_the_zip(layout, tmp_path, monkeypatch):
+    from aoe4replay import applog
+
+    _write(layout["docs"] / "warnings.log", GAME_HEADER)
+    _write(layout["wrapper"] / "wrapper.log", "argv=['C:\\Users\\someone\\x.exe']\n")
+    monkeypatch.setattr(applog, "log_dir", lambda _root=None: layout["logs"])
+    monkeypatch.setattr(applog, "_fallback_dir", lambda: tmp_path / "no_fallback")
+    monkeypatch.setattr(logexport.tempfile, "gettempdir", lambda: str(layout["temp"]))
+    monkeypatch.setattr(logexport, "steam_report", lambda _cfg: "report\n")
+    from aoe4replay import launch
+
+    monkeypatch.setattr(launch, "_steam_wrapper_root", lambda _cfg: layout["wrapper"])
+
+    class Cfg:
+        project_root = tmp_path / "root"
+        documents = layout["docs"]
+
+    dest = tmp_path / "export.zip"
+    logexport.export(Cfg(), dest)
+    with zipfile.ZipFile(dest) as zf:
+        blob = b"".join(zf.read(n) for n in zf.namelist())
+    for private in (b"someone", b"SOMEONE-PC", b"PlayerOne"):
+        assert private not in blob

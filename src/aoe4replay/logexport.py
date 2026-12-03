@@ -20,6 +20,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import zipfile
@@ -197,16 +198,58 @@ def steam_report(cfg) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---- masking ------------------------------------------------------------------
+# The launcher's own logs are masked as they are written, but files from older
+# versions are not, and the game's logs never are. Everything is masked again on
+# the way into the zip, the same way plus the game's own personal fields.
+
+# The game's log header: "USER [name]" and "COMPUTER [name]".
+_GAME_FIELD_RE = re.compile(r"^(\s*(?:USER|COMPUTER) \[)[^\]\r\n]*(\])", re.MULTILINE)
+_STEAM_NAME_RE = re.compile(r"Current Steam name is \[([^\]\r\n]+)\]")
+_STEAM_ID_RE = re.compile(r"(?<!\d)7656119\d{10}(?!\d)")
+_MIN_NAME = 3  # shorter names would mask ordinary words
+
+
+def steam_names(entries: list[tuple[Path, str]]) -> set[str]:
+    """Steam display names the game wrote into its logs, to mask everywhere."""
+    names: set[str] = set()
+    for source, arcname in entries:
+        if not arcname.startswith("game/") or "warnings" not in arcname:
+            continue
+        with contextlib.suppress(OSError):
+            text = source.read_bytes().decode("utf-8", errors="replace")
+            names.update(n.strip() for n in _STEAM_NAME_RE.findall(text))
+    return {n for n in names if len(n) >= _MIN_NAME}
+
+
+def mask_log(data: bytes, names: set[str] | frozenset[str] = frozenset()) -> bytes:
+    """``data`` with personal details masked: the Windows user and its home
+    folder, URL query strings, the game's USER/COMPUTER fields, Steam names and
+    Steam ids. Bytes that aren't UTF-8 (the game writes some paths in the system
+    code page) pass through untouched."""
+    from . import applog
+
+    text = data.decode("utf-8", errors="surrogateescape")
+    text = applog.redact(text)
+    text = _GAME_FIELD_RE.sub(r"\1<masked>\2", text)
+    for name in sorted(names, key=len, reverse=True):
+        text = re.sub(re.escape(name), "<steam-name>", text, flags=re.IGNORECASE)
+    text = _STEAM_ID_RE.sub("<steam-id>", text)
+    return text.encode("utf-8", errors="surrogateescape")
+
+
 def write_zip(
     entries: list[tuple[Path, str]],
     dest: Path,
     *,
     header: str = "",
     extras: dict[str, str] | None = None,
+    transform=None,
 ) -> ExportResult:
     """Write ``entries`` to ``dest`` (through a temporary file, so a failed export
     never leaves a half-written zip under the chosen name). ``extras`` are text
-    files made at export time, stored under their given names."""
+    files made at export time, stored under their given names. ``transform``
+    (bytes -> bytes) is applied to each file; one it fails on is left out."""
     result = ExportResult()
     included: list[str] = []
     part = dest.with_name(dest.name + ".part")
@@ -221,6 +264,14 @@ def write_zip(
                 except OSError as exc:
                     result.skipped.append(f"{arcname} ({exc.strerror or exc})")
                     continue
+                if transform is not None:
+                    try:
+                        data = transform(data)
+                    except Exception:  # noqa: BLE001 - never ship a file unmasked
+                        log.warning("Could not mask %s; left out of the export", arcname,
+                                    exc_info=True)
+                        result.skipped.append(f"{arcname} (could not be masked)")
+                        continue
                 info = zipfile.ZipInfo(arcname, date_time=max(stamp, (1980, 1, 1, 0, 0, 0)))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 zf.writestr(info, data)
@@ -267,7 +318,11 @@ def export(cfg, dest: Path, *, version: str = "") -> ExportResult:
         extras["steam-launch-options.txt"] = steam_report(cfg)
     except Exception:  # noqa: BLE001 - the logs still go out without it
         log.warning("Could not describe the Steam launch options", exc_info=True)
-    result = write_zip(entries, Path(dest), header=header, extras=extras)
+    names = steam_names(entries)
+    result = write_zip(
+        entries, Path(dest), header=header, extras=extras,
+        transform=lambda data: mask_log(data, names),
+    )
     log.info(
         "Logs exported: %d files, %d bytes, %d skipped, %.1f s",
         result.files, result.bytes, len(result.skipped), time.monotonic() - began,

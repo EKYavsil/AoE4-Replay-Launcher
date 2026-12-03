@@ -250,6 +250,52 @@ def test_passthrough_appends_extra_args(rec, tmp_path):
     assert "-dx12" in cmd and "-console" in cmd
 
 
+@pytest.mark.parametrize("saved", [
+    # A mistyped shim path kept as the user's own options.
+    '"C:\\Users\\player\\AppData\\Local\\AoE4ReplayLauncher\\steam_wrapper\\steamsim.exe"'
+    " %command%",
+    # An older source-install wrapper, cut short by Steam.
+    '"C:\\src\\.venv\\Scripts\\pythonw.exe" -m aoe4replay.steamwrap --dispatch "C:\\Use',
+    # A wrapper module run by its script path.
+    '"C:\\src\\pythonw.exe" "C:\\src\\aoe4replay\\steamwrap.py" --dispatch "C:\\d.json" %command%',
+])
+def test_passthrough_ignores_saved_options_that_name_a_wrapper(rec, tmp_path, saved):
+    disp = _dispatch(tmp_path, original_launch_options=saved)
+    rc = steamwrap.run_dispatch(disp, ["C:/game.exe", "arg"])
+    assert rc == 0
+    assert rec[0]["cmd"] == ["C:/game.exe", "arg"]  # the plain game, nothing else
+    assert "ignored" in (tmp_path / "wrapper.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("own", ["-dx12 -console", "mangohud %command% -foo", "-nomovies"])
+def test_passthrough_keeps_the_users_own_options(rec, tmp_path, own):
+    disp = _dispatch(tmp_path, original_launch_options=own)
+    steamwrap.run_dispatch(disp, ["C:/game.exe"])
+    cmd = rec[0]["cmd"]
+    text = cmd if isinstance(cmd, str) else " ".join(cmd)
+    assert all(part in text for part in own.replace("%command%", "").split())
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("", False),
+    ("-dev -nomovies", False),
+    ("%command% -nosound", False),
+    ('"C:\\Tools\\overlay.exe" %command%', False),
+    ("AOE4REPLAY", True),
+    ("x\\steam_wrapper\\y", True),
+    ('"C:\\x\\STEAMSHIM.EXE" %command%', True),
+    ('"C:\\x\\launcher.exe" --steam-wrapper-dispatch "c.json"', True),
+])
+def test_looks_like_wrapper(text, expected):
+    assert steamwrap.looks_like_wrapper(text) is expected
+
+
+def test_launch_and_dispatcher_share_the_markers():
+    from aoe4replay import launch
+
+    assert launch._WRAPPER_MARKERS is steamwrap.WRAPPER_MARKERS
+
+
 def test_passthrough_without_steam_command_returns_error(rec, tmp_path):
     disp = _dispatch(tmp_path)
     rc = steamwrap.run_dispatch(disp, [])

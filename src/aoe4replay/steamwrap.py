@@ -32,6 +32,26 @@ _FALLBACK_LOG = Path(os.environ.get("TEMP", ".")) / "aoe4-replay-wrapper.log"
 _LOG_MAX_BYTES = 1_000_000  # rotate the log past ~1 MB; keep a single .1 backup
 
 
+#: Text that only the launcher's own wrapper invocations contain, in any form
+#: one has taken: the package or wrapper module name (``-m aoe4replay.steamwrap``
+#: or a path to ``steamwrap.py``), the shim, the wrapper folder, or the packaged
+#: exe's flags.
+WRAPPER_MARKERS = (
+    "aoe4replay",
+    "steamwrap",
+    "steamshim.exe",
+    "\\steam_wrapper\\",
+    "--steam-wrapper",
+)
+
+
+def looks_like_wrapper(text: str) -> bool:
+    """True if ``text`` names the launcher's wrapper rather than being the user's
+    own launch options (which never mention the launcher)."""
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in WRAPPER_MARKERS)
+
+
 def log_settings(dispatch_config: Path) -> dict:
     """Where the wrapper process logs: ``wrapper.log`` beside its dispatch
     config (the folder the launcher writes it to), ~1 MB with one backup."""
@@ -248,6 +268,12 @@ def _active_request(dispatch: dict, log_path: Path) -> dict | None:
 
 def _passthrough_command(dispatch: dict, steam_command: list[str], log_path: Path) -> int:
     original = str(dispatch.get("original_launch_options") or "").strip()
+    if original and looks_like_wrapper(original):
+        # Kept as the user's own options but really a launcher wrapper invocation
+        # (an older, damaged or cut-short one). Running it would start a wrapper
+        # that may not exist instead of the game, so normal Play would fail.
+        _log(log_path, f"saved launch options name a launcher wrapper; ignored: {original!r}")
+        original = ""
     if not steam_command:
         _log(log_path, "no steam command was supplied for passthrough")
         return 2

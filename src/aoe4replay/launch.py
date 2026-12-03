@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import gamelog, replaymods, tools
+from . import gamelog, replaymods, steamwrap, tools
 from .applog import CONSOLE
 from .config import Config
 
@@ -818,8 +818,6 @@ def _shim_check_path() -> str:
     """
     if getattr(sys, "frozen", False):
         return str(Path(sys.executable))
-    from . import steamwrap
-
     return str(Path(steamwrap.__file__).resolve())
 
 
@@ -870,16 +868,8 @@ def _write_shim_cfg(cfg: Config, check_path: str, prefix: str) -> None:
 #: working. Ours must stay under that, with a few bytes to spare.
 _LAUNCH_OPTIONS_MAX_BYTES = 255
 
-# Text that only our own wrapper invocations contain, in any form one has taken:
-# the package or wrapper module name (``-m aoe4replay.steamwrap`` or a path to
-# ``steamwrap.py``), the shim, the wrapper folder, or the packaged exe's flags.
-_WRAPPER_MARKERS = (
-    "aoe4replay",
-    "steamwrap",
-    "steamshim.exe",
-    "\\steam_wrapper\\",
-    "--steam-wrapper",
-)
+# Shared with the dispatcher, which must recognise the same forms at launch time.
+_WRAPPER_MARKERS = steamwrap.WRAPPER_MARKERS
 
 
 def _is_dispatch_launch_options(value: str) -> bool:
@@ -897,8 +887,7 @@ def _is_replay_wrapper_launch_options(value: str, desired: str = "") -> bool:
     of them is ever kept and replayed as the user's options."""
     if _is_dispatch_launch_options(value):
         return True
-    lowered = value.lower()
-    if any(marker in lowered for marker in _WRAPPER_MARKERS):
+    if steamwrap.looks_like_wrapper(value):
         return True
     text = value.strip()
     return bool(desired) and len(text) >= 8 and desired.startswith(text)
@@ -1129,6 +1118,88 @@ def _planned_launch_options(cfg: Config) -> str:
     if _bundled_shim_path() is not None:
         return f"{_quote_arg(_shim_exe_path(cfg))} %command%"
     return f"{_dispatcher_prefix(_steam_wrapper_dispatch_config(cfg))} %command%"
+
+
+# --- path lengths an older-build replay depends on ------------------------------
+
+#: Windows' classic path limit for programs that are not long-path aware (the
+#: game, RunAsDate, the shim): 260 UTF-16 units including the closing NUL.
+#: A working directory gets one fewer (258), but the build folder never needs
+#: its own check: the game exe inside it always reaches 259 first.
+_MAX_FILE_PATH = 259
+#: The deepest file in a game build, relative to the build folder: the same
+#: menu movie (cardinal\movies\source\fe\900p\backgrounds\<name>.webm) in every
+#: build from 2023 to 2026. The game's telemetry data, which it reads while
+#: loading, is only 14 characters shorter.
+_DEEPEST_GAME_FILE = 84
+#: Longest build id when the build map can't be read ("YYYY-MM-DD-live" is 15).
+_LONGEST_BUILD_ID = 22
+
+
+def _win_len(path: Path | str) -> int:
+    """Length as Windows counts it for MAX_PATH (UTF-16 code units)."""
+    return len(str(path).encode("utf-16-le")) // 2
+
+
+def _longest_build_id(cfg: Config) -> int:
+    try:
+        data = json.loads(
+            (cfg.project_root / "data" / "aoe4-build-map.json").read_text(encoding="utf-8")
+        )
+        # A build's folder is named after its build id (e.g. 2026-11-12-live).
+        ids = [str(b.get("buildId") or "") for b in data if isinstance(b, dict)]
+        return max((len(i) for i in ids), default=_LONGEST_BUILD_ID) or _LONGEST_BUILD_ID
+    except (OSError, ValueError, TypeError, AttributeError):
+        return _LONGEST_BUILD_ID
+
+
+_SHORTER_FOLDER = "Move the launcher to a shorter folder, for example C:\\AoE4ReplayLauncher."
+
+
+def path_length_problem(cfg: Config) -> str | None:
+    """Why older-build replays can't play from this folder, or None when they can.
+
+    The game, RunAsDate and the shim are not long-path aware: a program past
+    Windows' limit cannot even be started, and a game whose files are past it
+    closes while loading. Uses the longest build id the launcher knows, since
+    the replay's own build is only resolved later. Read-only; never raises.
+    """
+    try:
+        root = Path(cfg.project_root)
+        build = root / "launch_work" / "builds" / ("x" * _longest_build_id(cfg))
+        programs = [
+            ("The launcher program", Path(_shim_check_path())),
+            ("The launcher's Python", Path(sys.executable)),
+            ("RunAsDate", Path(cfg.runasdate)),
+            ("The replay build's game program", build / _GAME_IMAGE),
+        ]
+        if getattr(sys, "frozen", False):
+            programs.pop(1)  # the exe is the program checked above
+        for label, path in programs:
+            size = _win_len(path)
+            if size > _MAX_FILE_PATH:
+                log.warning("Path too long for an older-build replay: %s is %d (limit %d)",
+                            label, size, _MAX_FILE_PATH)
+                return (
+                    f"{label} would sit at a path of {size} characters, longer than "
+                    f"Windows can start ({_MAX_FILE_PATH}), so older replays can't play "
+                    f"from this folder. {_SHORTER_FOLDER}"
+                )
+        deepest = _win_len(build) + 1 + _DEEPEST_GAME_FILE
+        if deepest > _MAX_FILE_PATH:
+            root_len = _win_len(root)
+            allowed = root_len - (deepest - _MAX_FILE_PATH)
+            log.warning("Deepest game file would be at %d characters (limit %d); data root %d",
+                        deepest, _MAX_FILE_PATH, root_len)
+            return (
+                f"The launcher's folder path is {root_len} characters long; older "
+                f"replays need it to be at most {allowed}. Past that, Windows can't "
+                "open some of the game's files and the game closes while loading. "
+                f"{_SHORTER_FOLDER}"
+            )
+    except Exception:  # noqa: BLE001 - a check must never stop a replay by itself
+        log.warning("Could not check the replay path lengths", exc_info=True)
+    return None
 
 
 def wrapper_setup_problem(cfg: Config) -> str | None:
@@ -1454,6 +1525,11 @@ def launch_replay(
     """
     launch_dir = Path(launch_dir)
     exe = find_executable(launch_dir)
+    # Refused before mods or Steam are touched; the panel asks the same up front,
+    # this covers every other caller.
+    too_long = path_length_problem(cfg)
+    if too_long:
+        raise RuntimeError(too_long)
     ensure_steam_running(cfg)
     mods_state = None if keep_mods else disable_user_mods(cfg)
     try:

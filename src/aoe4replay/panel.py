@@ -9046,14 +9046,21 @@ class Panel(ctk.CTk):
         # Steam restart. Warn the user (the account picker may appear) before it runs.
         restart_warn = False
         setup_problem = None
+        too_long = None
         try:
             if not service._is_current_build(self.cfg, path):
+                too_long = launch.path_length_problem(self.cfg)
                 setup_problem = launch.wrapper_setup_problem(self.cfg)
                 restart_warn = (
                     setup_problem is None and launch.wrapper_restart_pending(self.cfg)
                 )
         except Exception:  # noqa: BLE001 - only decides whether to warn first
             _log.warning("Could not tell whether Steam needs a restart", exc_info=True)
+        # Said before anything is downloaded or Steam is restarted.
+        if too_long:
+            _log.info("Play stopped: the launcher's folder path is too long")
+            self._info("Folder path too long", too_long)
+            return
         if setup_problem:
             # Said before the restart notice: the setup would be refused anyway.
             _log.info("Play stopped: the Steam wrapper can't be set up here")
