@@ -364,6 +364,53 @@ _MODE_LEADERBOARDS = {
     "Quick Match 4v4": "qm_4v4",
     "Free-for-All": "qm_ffa",
 }
+# Civilization filter: dropdown label -> aoe4world `civilization` value (None = no
+# filter). Server-side, it matches the civ the searched profile played (Player 1
+# in Head to Head), never the opponent's. The API takes one lowercase id per
+# request and answers an unknown one with 404, so only these ids are ever sent.
+_CIV_FILTERS = {
+    "All civs": None,
+    "Abbasid Dynasty": "abbasid_dynasty",
+    "Ayyubids": "ayyubids",
+    "Byzantines": "byzantines",
+    "Chinese": "chinese",
+    "Delhi Sultanate": "delhi_sultanate",
+    "English": "english",
+    "French": "french",
+    "Golden Horde": "golden_horde",
+    "Holy Roman Empire": "holy_roman_empire",
+    "House of Lancaster": "house_of_lancaster",
+    "Japanese": "japanese",
+    "Jeanne d'Arc": "jeanne_darc",
+    "Jin Dynasty": "jin_dynasty",
+    "Knights Templar": "knights_templar",
+    "Macedonian Dynasty": "macedonian_dynasty",
+    "Malians": "malians",
+    "Mongols": "mongols",
+    "Order of the Dragon": "order_of_the_dragon",
+    "Ottomans": "ottomans",
+    "Rus": "rus",
+    "Scots": "scots",
+    "Sengoku Daimyo": "sengoku_daimyo",
+    "Tughlaq Dynasty": "tughlaq_dynasty",
+    "Vikings": "vikings",
+    "Zhu Xi's Legacy": "zhu_xis_legacy",
+}
+# The civ button keeps the width of its neighbours, so a name too long for it
+# shows in a shorter form there; the menu always lists the full name.
+_CIV_BUTTON_LABELS = {
+    "Abbasid Dynasty": "Abbasid",
+    "Delhi Sultanate": "Delhi",
+    "Golden Horde": "Horde",
+    "Holy Roman Empire": "HRE",
+    "House of Lancaster": "Lancaster",
+    "Knights Templar": "Templars",
+    "Macedonian Dynasty": "Macedonian",
+    "Order of the Dragon": "Dragon",
+    "Sengoku Daimyo": "Sengoku",
+    "Tughlaq Dynasty": "Tughlaq",
+    "Zhu Xi's Legacy": "Zhu Xi",
+}
 INFO_DISCORD_URL = "https://discord.gg/HsmQ8wQFA5"
 INFO_GMAIL_URL = "https://mail.google.com/mail/?view=cm&fs=1&to=eyavsil44@gmail.com"
 
@@ -593,8 +640,17 @@ class IconEntry(ctk.CTkFrame):
 class ModeMenuButton(ctk.CTkButton):
     """Theme-matched game-mode selector that keeps its current value visible."""
 
-    def __init__(self, master, *, values: list[str], font: ctk.CTkFont, command) -> None:
+    def __init__(
+        self,
+        master,
+        *,
+        values: list[str],
+        font: ctk.CTkFont,
+        command,
+        button_labels: dict[str, str] | None = None,
+    ) -> None:
         self._on_select = command
+        self._button_labels = dict(button_labels or {})
         self._value = tk.StringVar(master=master, value=values[0])
         self._menu = tk.Menu(
             master,
@@ -625,9 +681,8 @@ class ModeMenuButton(ctk.CTkButton):
             **theme.button_style("neutral"),
         )
 
-    @staticmethod
-    def _button_text(value: str) -> str:
-        return f"  {value}   ▾"
+    def _button_text(self, value: str) -> str:
+        return f"  {self._button_labels.get(value, value)}   ▾"
 
     def _open_menu(self) -> None:
         self._menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
@@ -1168,6 +1223,7 @@ class Panel(ctk.CTk):
         self._pg_since: str | None = None  # API server-side lower bound (YYYY-MM-DD)
         self._pg_until: date | None = None  # client-side upper bound
         self._pg_mode: str | None = None  # server-side leaderboard filter (rm_1v1, qm_ffa, …)
+        self._pg_civ: str | None = None  # server-side civilization filter (french, …)
         self._h2h_ids: tuple[int, int] | None = None
         self._h2h_page = 0  # currently displayed h2h page
         self._h2h_start_page = 1
@@ -1176,6 +1232,7 @@ class Panel(ctk.CTk):
         self._h2h_since: str | None = None
         self._h2h_until: date | None = None
         self._h2h_mode: str | None = None  # server-side leaderboard filter
+        self._h2h_civ: str | None = None  # server-side civ filter (Player 1's civ)
         self._split_initialized = False
         self._split_min_main_height = 380
         self._split_min_download_height = 150
@@ -2533,6 +2590,8 @@ class Panel(ctk.CTk):
             self.h_filter_btn.configure(width=action_width)
             self.p_filter_mode.configure(width=action_width)
             self.h_filter_mode.configure(width=action_width)
+            self.p_filter_civ.configure(width=action_width)
+            self.h_filter_civ.configure(width=action_width)
             search_size = (action_width - 10, 40)
             clear_size = (action_width - 10, 40)
             self.p_filter_clear.configure(width=action_width)
@@ -5913,10 +5972,18 @@ class Panel(ctk.CTk):
             top, "Search", 138, self.on_profile_search, icon_name="search"
         )
         self.p_search_btn.pack(side="left", padx=0, pady=19)
-        self.p_filter_box, self.p_filter_btn, self.p_filter_clear, self.p_filter_mode = (
-            self._make_filter_box(
-                top, self._open_profile_filter, self._reset_profile, self._apply_profile_mode
-            )
+        (
+            self.p_filter_box,
+            self.p_filter_btn,
+            self.p_filter_clear,
+            self.p_filter_mode,
+            self.p_filter_civ,
+        ) = self._make_filter_box(
+            top,
+            self._open_profile_filter,
+            self._reset_profile,
+            self._apply_profile_mode,
+            self._apply_profile_civ,
         )
         # Present the profile controls as one continuous 48 px-high toolbar group.
         # Square inner edges avoid dark wedges between adjacent rounded widgets.
@@ -5924,6 +5991,7 @@ class Panel(ctk.CTk):
             self.p_entry,
             self.p_filter_btn,
             self.p_filter_mode,
+            self.p_filter_civ,
             self.p_search_btn,
             self.p_filter_clear,
         ):
@@ -6017,10 +6085,18 @@ class Panel(ctk.CTk):
             top, "Search", 138, self.on_search, icon_name="search"
         )
         self.search_btn.pack(side="left", padx=0, pady=19)
-        self.h_filter_box, self.h_filter_btn, self.h_filter_clear, self.h_filter_mode = (
-            self._make_filter_box(
-                top, self._open_h2h_filter, self._reset_h2h, self._apply_h2h_mode
-            )
+        (
+            self.h_filter_box,
+            self.h_filter_btn,
+            self.h_filter_clear,
+            self.h_filter_mode,
+            self.h_filter_civ,
+        ) = self._make_filter_box(
+            top,
+            self._open_h2h_filter,
+            self._reset_h2h,
+            self._apply_h2h_mode,
+            self._apply_h2h_civ,
         )
         # Match Profile Games: one continuous, equal-height toolbar group whose
         # inner edges remain square when the filters and Clear button appear.
@@ -6029,6 +6105,7 @@ class Panel(ctk.CTk):
             self.entry2,
             self.h_filter_btn,
             self.h_filter_mode,
+            self.h_filter_civ,
             self.search_btn,
             self.h_filter_clear,
         ):
@@ -7664,10 +7741,12 @@ class Panel(ctk.CTk):
         self._h2h_since = None
         self._h2h_until = None
         self._h2h_mode = None
+        self._h2h_civ = None
         self._h2h_start_page = 1
         self._h2h_page_cache = {}
         self.h_filter_btn.configure(text="Date filter")
         self.h_filter_mode.set("All modes")
+        self.h_filter_civ.set("All civs")
         self.h_filter_clear.pack_forget()
         self.h_filter_box.pack_forget()
         self.h_pager.place_forget()
@@ -7745,7 +7824,12 @@ class Panel(ctk.CTk):
             if self._h2h_until:
                 since = (self._h2h_until + timedelta(days=1)).isoformat()
                 _, prefix = aoe4world.player_games(
-                    id1, 1, since=since, leaderboard=self._h2h_mode, opponent=id2
+                    id1,
+                    1,
+                    since=since,
+                    leaderboard=self._h2h_mode,
+                    opponent=id2,
+                    civilization=self._h2h_civ,
                 )
                 if prefix:
                     start_page = prefix // 50 + 1
@@ -7783,7 +7867,7 @@ class Panel(ctk.CTk):
 
     def _refresh_h2h(self) -> None:
         """↻ Reload this head-to-head from its first page with a fresh API call —
-        e.g. to pull in a match that just finished. Keeps the active date/mode
+        e.g. to pull in a match that just finished. Keeps the active date/mode/civ
         filters; drops the page cache."""
         if self._searching or self._h2h_ids is None:
             return
@@ -7802,7 +7886,12 @@ class Panel(ctk.CTk):
     def _h2h_worker(self, id1: int, id2: int, page: int) -> None:
         try:
             games, total = aoe4world.player_games(
-                id1, page, since=self._h2h_since, leaderboard=self._h2h_mode, opponent=id2
+                id1,
+                page,
+                since=self._h2h_since,
+                leaderboard=self._h2h_mode,
+                opponent=id2,
+                civilization=self._h2h_civ,
             )
         except Exception as exc:  # noqa: BLE001 - report instead of wedging the UI
             msg = self._api_error_text(exc)
@@ -7863,10 +7952,11 @@ class Panel(ctk.CTk):
 
     # ---- date-range filter (calendar) -------------------------------------
 
-    def _make_filter_box(self, parent, on_open, on_reset, on_mode_change):
-        """A (hidden) box holding the 'Date filter' button, a game-mode dropdown, and
-        a reset (✕) button. Same height as the search/entry widgets. Date and mode are
-        independent server-side filters; either or both can be active."""
+    def _make_filter_box(self, parent, on_open, on_reset, on_mode_change, on_civ_change):
+        """A (hidden) box holding the 'Date filter' button, a game-mode dropdown, a
+        civilization dropdown, and a reset (✕) button. Same height as the
+        search/entry widgets. Date, mode and civ are independent server-side
+        filters; any combination can be active."""
         box = ctk.CTkFrame(parent, fg_color="transparent")
         btn = ctk.CTkButton(
             box,
@@ -7887,6 +7977,15 @@ class Panel(ctk.CTk):
         )
         mode.set("All modes")
         mode.pack(side="left", padx=0)
+        civ = ModeMenuButton(
+            box,
+            values=list(_CIV_FILTERS),
+            font=self.font_bold,
+            command=on_civ_change,
+            button_labels=_CIV_BUTTON_LABELS,
+        )
+        civ.set("All civs")
+        civ.pack(side="left", padx=0)
         clear = ctk.CTkButton(
             parent,
             text="",
@@ -7900,7 +7999,7 @@ class Panel(ctk.CTk):
         self._set_full_face_button_asset(
             clear, "theme/button-clear-face.png", (140, 40)
         )
-        return box, btn, clear, mode
+        return box, btn, clear, mode, civ
 
     def _pick_date_range(self, on_done) -> None:
         """Open a 'From' calendar, then a 'To' calendar; call on_done(from, to)."""
@@ -7930,12 +8029,18 @@ class Panel(ctk.CTk):
         if self._pg_profile is not None:
             self._start_profile(self._pg_profile)
 
+    def _apply_profile_civ(self, label: str) -> None:
+        self._pg_civ = _CIV_FILTERS.get(label)
+        if self._pg_profile is not None:
+            self._start_profile(self._pg_profile)
+
     def _reset_profile(self) -> None:
         """✕ resets the tab's top to its initial (just-opened) state."""
         self._pg_profile = None
         self._pg_since = None
         self._pg_until = None
         self._pg_mode = None
+        self._pg_civ = None
         self._pg_page = 0
         self._pg_start_page = 1
         self._pg_total = None
@@ -7943,6 +8048,7 @@ class Panel(ctk.CTk):
         self.p_entry.delete(0, "end")
         self.p_filter_btn.configure(text="Date filter")
         self.p_filter_mode.set("All modes")
+        self.p_filter_civ.set("All civs")
         self.p_filter_clear.pack_forget()
         self.p_filter_box.pack_forget()
         self.p_status.pack_forget()
@@ -7972,6 +8078,11 @@ class Panel(ctk.CTk):
         if self._h2h_ids:
             self._start_h2h(*self._h2h_ids)
 
+    def _apply_h2h_civ(self, label: str) -> None:
+        self._h2h_civ = _CIV_FILTERS.get(label)
+        if self._h2h_ids:
+            self._start_h2h(*self._h2h_ids)
+
     def _reset_h2h(self) -> None:
         """✕ resets the tab's top to its initial (just-opened) state."""
         self._h2h_ids = None
@@ -7982,10 +8093,12 @@ class Panel(ctk.CTk):
         self._h2h_since = None
         self._h2h_until = None
         self._h2h_mode = None
+        self._h2h_civ = None
         self.entry1.delete(0, "end")
         self.entry2.delete(0, "end")
         self.h_filter_btn.configure(text="Date filter")
         self.h_filter_mode.set("All modes")
+        self.h_filter_civ.set("All civs")
         self.h_filter_clear.pack_forget()
         self.h_filter_box.pack_forget()
         self.h_pager.place_forget()
@@ -8012,8 +8125,10 @@ class Panel(ctk.CTk):
         self._pg_since = None
         self._pg_until = None
         self._pg_mode = None
+        self._pg_civ = None
         self.p_filter_btn.configure(text="Date filter")
         self.p_filter_mode.set("All modes")
+        self.p_filter_civ.set("All civs")
         self.p_filter_clear.pack_forget()
         self.p_filter_box.pack_forget()
         self.notify.configure(text="")
@@ -8160,10 +8275,10 @@ class Panel(ctk.CTk):
             start_page = 1
             if self._pg_until:
                 since = (self._pg_until + timedelta(days=1)).isoformat()
-                # prefix must be counted within the same mode, or the page offset
-                # would be wrong when a leaderboard filter is also active.
+                # prefix must be counted within the same mode and civ, or the
+                # page offset would be wrong when those filters are also active.
                 _, prefix = aoe4world.player_games(
-                    pid, 1, since=since, leaderboard=self._pg_mode
+                    pid, 1, since=since, leaderboard=self._pg_mode, civilization=self._pg_civ
                 )
                 if prefix:
                     start_page = prefix // 50 + 1
@@ -8201,7 +8316,7 @@ class Panel(ctk.CTk):
     def _refresh_profile(self) -> None:
         """↻ Reload the current profile from its first page with a fresh API call —
         e.g. to pull in a match that just finished, whose replay may still be
-        arriving. Keeps the active date/mode filters; drops the page cache."""
+        arriving. Keeps the active date/mode/civ filters; drops the page cache."""
         if self._pg_searching or self._pg_profile is None:
             return
         self._start_profile(self._pg_profile)
@@ -8223,7 +8338,11 @@ class Panel(ctk.CTk):
     def _profile_worker(self, pid: int, page: int) -> None:
         try:
             games, total = aoe4world.player_games(
-                pid, page, since=self._pg_since, leaderboard=self._pg_mode
+                pid,
+                page,
+                since=self._pg_since,
+                leaderboard=self._pg_mode,
+                civilization=self._pg_civ,
             )
         except Exception as exc:  # noqa: BLE001 - report instead of wedging the UI
             msg = self._api_error_text(exc)

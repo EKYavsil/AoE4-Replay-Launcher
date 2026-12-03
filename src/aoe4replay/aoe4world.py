@@ -456,14 +456,17 @@ def player_games(
     since: str | None = None,
     leaderboard: str | None = None,
     opponent: int | None = None,
+    civilization: str | None = None,
 ) -> tuple[list[dict], int | None]:
     """One page (50) of a player's games plus the total game count.
 
     The page already contains full per-game info (players, civs, map, result),
     so no extra call per game is needed. Pages are fetched on demand only.
     ``since`` (a ``YYYY-MM-DD`` date), ``leaderboard`` (e.g. ``rm_1v1``, ``qm_ffa``)
-    and ``opponent`` (a profile id — restricts to head-to-head games vs that player)
-    all filter server-side, so the page count / total stays correct for any of them.
+    ``opponent`` (a profile id — restricts to head-to-head games vs that player)
+    and ``civilization`` (an aoe4world civ id such as ``french``; the civ
+    ``profile_id`` played, not the opponent's) all filter server-side, so the
+    page count / total stays correct for any of them.
     """
     url = f"{_API}/players/{profile_id}/games?page={page}"
     if since:
@@ -472,6 +475,8 @@ def player_games(
         url += f"&leaderboard={leaderboard}"
     if opponent:
         url += f"&opponent_profile_id={opponent}"
+    if civilization:
+        url += f"&civilization={civilization}"
     data = _get_json(url, strict=True)
     games = _extract_items(data)
     total = data.get("total_count") if isinstance(data, dict) else None
