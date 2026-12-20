@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import ctypes
 import faulthandler
 import logging
 import logging.handlers
@@ -382,10 +383,54 @@ def install_hooks(process: str, crash_dir: Path | None = None) -> None:
                 Path(crash_dir).mkdir(parents=True, exist_ok=True)
                 crash_path = Path(crash_dir) / f"{process}-crash.log"
                 _roll_crash_file(crash_path)
+                _note_earlier_crash(crash_path)
                 _fault_file = open(  # noqa: SIM115 - must stay open for the process's life
                     crash_path, "a", encoding="utf-8"
                 )
                 faulthandler.enable(file=_fault_file, all_threads=True)
+                _send_c_stderr_to(crash_path)
+
+
+def _note_earlier_crash(path: Path) -> None:
+    """Put the time of the newest crash record in the log: the records
+    themselves carry none."""
+    with contextlib.suppress(OSError):
+        info = path.stat()
+        if info.st_size:
+            log.info("%s holds %d bytes from earlier runs, last written %s", path.name,
+                     info.st_size, time.strftime(_DATEFMT, time.localtime(info.st_mtime)))
+
+
+def _send_c_stderr_to(path: Path) -> None:
+    """Keep the message of a fatal Python error. Python switches faulthandler
+    off and prints those to the C ``stderr``, which a windowed process does not
+    have, so they would be lost. With a usable ``stderr`` nothing changes."""
+    if os.name != "nt" or sys.stderr is not None:
+        return
+    with contextlib.suppress(Exception):
+        # The full path: the packaged app carries its own copy of this DLL, with
+        # its own ``stderr``, while Python itself uses the one from Windows.
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        ucrt = ctypes.CDLL(str(system / "ucrtbase.dll"))
+        ucrt.__acrt_iob_func.restype = ctypes.c_void_p
+        ucrt._wfreopen.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p]
+        ucrt._wfreopen.restype = ctypes.c_void_p
+        # "N": child processes do not inherit the handle.
+        ucrt._wfreopen(str(path), "abN", ucrt.__acrt_iob_func(2))
+
+
+def arm_hang_dump(seconds: float) -> None:
+    """Write every thread's stack to the crash file unless this is called again
+    (or :func:`disarm_hang_dump`) within ``seconds``. The wait happens in native
+    code, so it works even when no Python thread can run. Never raises."""
+    if _fault_file is not None:
+        with contextlib.suppress(Exception):
+            faulthandler.dump_traceback_later(seconds, file=_fault_file)
+
+
+def disarm_hang_dump() -> None:
+    with contextlib.suppress(Exception):
+        faulthandler.cancel_dump_traceback_later()
 
 
 def _roll_crash_file(path: Path) -> None:

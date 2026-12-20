@@ -117,6 +117,7 @@ from . import (  # noqa: E402
     replaysearch,
     service,
     steamqr,
+    uiguard,
 )
 from . import (  # noqa: E402
     ui_theme as theme,
@@ -1119,6 +1120,8 @@ class Panel(ctk.CTk):
 
     def __init__(self, cfg: Config) -> None:
         super().__init__()
+        self._ui_guard = uiguard.UiGuard(self)
+        self._ui_guard.start()  # before the first worker thread
         with contextlib.suppress(Exception):
             _log.info("Panel opening: Tk %s, screen %dx%d, Tk scaling %.2f", tk.TkVersion,
                       self.winfo_screenwidth(), self.winfo_screenheight(),
@@ -1829,10 +1832,13 @@ class Panel(ctk.CTk):
         try:
             hwnd = self._native_window_handle()
             user32 = ctypes.windll.user32
-            user32.ShowWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
-            user32.ShowWindow.restype = ctypes.c_int
+            user32.ShowWindowAsync.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            user32.ShowWindowAsync.restype = ctypes.c_int
             self._chrome_restore_pending = True
-            user32.ShowWindow(ctypes.c_void_p(hwnd), 6)  # SW_MINIMIZE
+            # Async on purpose. ShowWindow would deliver Tk's <Unmap> bindings
+            # before it returns, inside this ctypes call, where tkinter has no
+            # thread state to restore: Python then aborts the whole process.
+            user32.ShowWindowAsync(ctypes.c_void_p(hwnd), 6)  # SW_MINIMIZE
         except Exception:
             self._chrome_restore_pending = False
             self.iconify()
@@ -9898,6 +9904,7 @@ class Panel(ctk.CTk):
         then close this window so only the clean instance remains."""
         args = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
         self._cancel_window_resize()
+        self._ui_guard.stop()
         _release_single_instance()  # drop the mutex first so the new instance isn't blocked
         try:
             subprocess.Popen(args)
@@ -9910,6 +9917,7 @@ class Panel(ctk.CTk):
 
     def _on_close(self) -> None:
         _log.info("Window closing%s", " during a replay or download" if self._playing else "")
+        self._ui_guard.stop()
         self._cancel_window_resize()
         self._hide_roster_tip()  # and its pointer check
         if self._notice_spin_job is not None:  # and the progress marker's timer
