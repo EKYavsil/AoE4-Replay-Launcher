@@ -58,31 +58,31 @@ def test_hashcache_tolerates_corrupt_lines_and_round_trips() -> None:
 
 def test_get_json_strict_raises_on_failure_but_soft_returns_none(monkeypatch) -> None:
     def boom(*_a, **_k):
-        raise OSError("network down")
+        raise aoe4world.nethttp.Unreachable("network down")
 
     monkeypatch.setattr(aoe4world.nethttp, "get", boom)
     # soft (build resolution) swallows it; strict (GUI) surfaces it as an error
-    assert aoe4world._get_json("http://x", retries=1) is None
+    assert aoe4world._get_json("http://x") is None
     with pytest.raises(aoe4world.Aoe4WorldError):
-        aoe4world._get_json("http://x", retries=1, strict=True)
+        aoe4world._get_json("http://x", strict=True)
 
 
 def test_get_json_404_is_not_found_not_a_failure(monkeypatch) -> None:
     monkeypatch.setattr(aoe4world.nethttp, "get", lambda *_a, **_k: (404, b""))
     # a clean 404 is a real (empty) answer, so it's None even in strict mode
-    assert aoe4world._get_json("http://x", retries=1, strict=True) is None
+    assert aoe4world._get_json("http://x", strict=True) is None
 
 
 def test_get_json_429_is_reported_as_the_rate_limit_message(monkeypatch) -> None:
     monkeypatch.setattr(aoe4world.nethttp, "get", lambda *_a, **_k: (429, b""))
     with pytest.raises(aoe4world.Aoe4WorldError) as exc:
-        aoe4world._get_json("http://x", retries=1, strict=True)
+        aoe4world._get_json("http://x", strict=True)
     assert "429" in str(exc.value)  # the clear "not the launcher" rate-limit text
 
 
 def test_get_json_parses_a_200_body(monkeypatch) -> None:
     monkeypatch.setattr(aoe4world.nethttp, "get", lambda *_a, **_k: (200, b'{"ok": true}'))
-    assert aoe4world._get_json("http://x", retries=1, strict=True) == {"ok": True}
+    assert aoe4world._get_json("http://x", strict=True) == {"ok": True}
 
 
 def test_contentindex_tolerates_corrupt_lines() -> None:

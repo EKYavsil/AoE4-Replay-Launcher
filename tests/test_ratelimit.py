@@ -294,7 +294,6 @@ def test_nethttp_sends_nothing_while_the_server_is_paused(clock, monkeypatch) ->
 def test_aoe4world_does_not_retry_a_429(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr(aoe4world.nethttp, "get", lambda url, **_k: calls.append(url) or (429, b""))
-    monkeypatch.setattr(aoe4world.time, "sleep", lambda _s: pytest.fail("no wait on 429"))
     with pytest.raises(aoe4world.Aoe4WorldError, match="429"):
         aoe4world._get_json(A4W, strict=True)
     assert len(calls) == 1
@@ -303,25 +302,26 @@ def test_aoe4world_does_not_retry_a_429(monkeypatch) -> None:
 def test_aoe4world_retries_a_server_error_once(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr(aoe4world.nethttp, "get", lambda url, **_k: calls.append(url) or (503, b""))
-    monkeypatch.setattr(aoe4world.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(nethttp, "_RETRY_WAIT", (0.0, 0.0))
     assert aoe4world._get_json(A4W) is None
     assert len(calls) == 2
 
 
 def test_aoe4world_retries_a_network_error_with_jittered_waits(monkeypatch) -> None:
-    waits: list[float] = []
+    waits: list[tuple] = []
+    calls: list[str] = []
 
-    def down(*_a, **_k):
-        raise OSError("offline")
+    def down(url, **_k):
+        calls.append(url)
+        raise nethttp.Unreachable("offline")
 
-    monkeypatch.setattr(aoe4world.nethttp, "get", down)
-    monkeypatch.setattr(aoe4world.time, "sleep", waits.append)
+    monkeypatch.setattr(nethttp, "get", down)
+    monkeypatch.setattr(nethttp.random, "uniform", lambda *span: waits.append(span) or 0.0)
     assert aoe4world._get_json(A4W) is None
-    assert len(waits) == 2 and 0.5 <= waits[0] <= 1.5 and 1.5 <= waits[1] <= 3.0
+    assert len(calls) == 3 and waits == [(0.5, 1.5)] * 2
 
 
 def test_a_paused_aoe4world_fails_at_once_with_the_time_left(clock, monkeypatch) -> None:
-    monkeypatch.setattr(aoe4world.time, "sleep", lambda _s: pytest.fail("no wait"))
     ratelimit.report(ratelimit.AOE4WORLD, 429)
     with pytest.raises(aoe4world.Aoe4WorldError, match="about 30 s"):
         aoe4world._get_json(A4W, strict=True)
@@ -451,6 +451,7 @@ def test_a_name_search_in_one_tab_never_drops_another_tabs_results(monkeypatch) 
         after=lambda _ms, fn: fn(),
         _load_country_flags=lambda _p: False,
         _render_suggestions=lambda players, query, frame, *_a: shown.append(frame.name),
+        _show_waiting=lambda *_a: None,
         _suggest_worker=None,  # only handed to the (captured) thread
     )
     tabs = [SimpleNamespace(name=n, winfo_children=lambda: []) for n in ("custom", "profile")]

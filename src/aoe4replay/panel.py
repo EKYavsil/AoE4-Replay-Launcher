@@ -183,6 +183,7 @@ DOWNLOAD_ROW_BUTTON_GAP = 9
 # While the divider is dragged, the panes follow once the mouse rests this long.
 SPLIT_SETTLE_MS = 200
 INFO_PARALLEL = 8          # downloaded replays' detail requests at once
+SLOW_ANSWER_MS = 8000      # a search says it is still waiting after this
 INFO_RETRY_SECONDS = 600   # a failed detail request is asked again after this
 MATCH_SERVICE_PARALLEL = 1  # WorldsEdge detail requests at once (it 429s sooner)
 CHAT_MODAL_WIDTH = 600
@@ -7545,7 +7546,7 @@ class Panel(ctk.CTk):
         else:
             for child in frame.winfo_children():
                 child.destroy()
-        status.configure(text=f"Searching '{query}'…")
+        self._show_waiting(status, f"Searching '{query}'…")
         token = self._suggest_tokens.get(id(frame), 0) + 1
         self._suggest_tokens[id(frame)] = token  # supersedes this tab's older search
         args = (query, frame, status, target_entry, after_pick, on_ready, token)
@@ -7575,6 +7576,20 @@ class Panel(ctk.CTk):
         if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
             return aoe4world.RATE_LIMIT_MSG
         return f"Something went wrong contacting {service}."
+
+    def _show_waiting(self, label, text: str) -> None:
+        """Show ``text`` while a request runs, and say so if the answer takes long."""
+        label.configure(text=text)
+        jobs = self.__dict__.setdefault("_waiting_jobs", {})
+        if label in jobs:
+            self.after_cancel(jobs[label])
+
+        def still_waiting() -> None:
+            del jobs[label]
+            if label.cget("text") == text:  # nothing newer is shown
+                label.configure(text=f"{text} no answer yet, still trying")
+
+        jobs[label] = self.after(SLOW_ANSWER_MS, still_waiting)
 
     def _h2h_failed(self, message: str) -> None:
         self._set_h2h_busy(False)
@@ -7815,7 +7830,7 @@ class Panel(ctk.CTk):
         v2 = self.entry2.get().strip()
         self._drop_h2h_filter()  # a fresh search isn't bound by an old date range
         self._set_h2h_busy(True)
-        self.status.configure(text="Resolving…")
+        self._show_waiting(self.status, "Resolving…")
         threading.Thread(target=self._h2h_resolve, args=(v1, v2), daemon=True).start()
 
     def _drop_h2h_filter(self) -> None:
@@ -7894,7 +7909,7 @@ class Panel(ctk.CTk):
             self.h_filter_clear.pack(
                 side="left", padx=0, pady=19, after=self.search_btn
             )
-        self.status.configure(text="Searching…")
+        self._show_waiting(self.status, "Searching…")
         threading.Thread(target=self._h2h_page_begin, args=(id1, id2), daemon=True).start()
 
     def _h2h_page_begin(self, id1: int, id2: int) -> None:
@@ -7960,7 +7975,7 @@ class Panel(ctk.CTk):
             return
         if self._h2h_ids is None:
             return
-        self.status.configure(text="Searching…")  # pager already locked by the caller
+        self._show_waiting(self.status, "Searching…")  # pager already locked by the caller
         id1, id2 = self._h2h_ids
         threading.Thread(target=self._h2h_worker, args=(id1, id2, page), daemon=True).start()
 
@@ -8199,7 +8214,7 @@ class Panel(ctk.CTk):
         if not self.p_status.winfo_manager():
             self._show_profile_status()
         self._set_profile_busy(True)
-        self.p_status.configure(text="Resolving…")
+        self._show_waiting(self.p_status, "Resolving…")
         threading.Thread(target=self._profile_resolve, args=(value,), daemon=True).start()
 
     def _drop_profile_filter(self) -> None:
@@ -8244,7 +8259,7 @@ class Panel(ctk.CTk):
         if not self.c_status.winfo_manager():
             self._show_profile_status()
         self._set_custom_busy(True)
-        self.c_status.configure(text="Resolving…")
+        self._show_waiting(self.c_status, "Resolving…")
         threading.Thread(target=self._custom_resolve, args=(value,), daemon=True).start()
 
     def _custom_resolve(self, value: str) -> None:
@@ -8277,7 +8292,7 @@ class Panel(ctk.CTk):
         if not self.c_status.winfo_manager():
             self._show_profile_status()
         self._set_custom_busy(True)
-        self.c_status.configure(text="Loading…")
+        self._show_waiting(self.c_status, "Loading…")
         threading.Thread(target=self._custom_worker, args=(pid,), daemon=True).start()
 
     def _custom_worker(self, pid: int) -> None:
@@ -8345,7 +8360,7 @@ class Panel(ctk.CTk):
         if not self.p_status.winfo_manager():
             self._show_profile_status()
         self._set_profile_busy(True)
-        self.p_status.configure(text="Loading…")
+        self._show_waiting(self.p_status, "Loading…")
         threading.Thread(target=self._profile_begin, args=(pid,), daemon=True).start()
 
     def _profile_begin(self, pid: int) -> None:
@@ -8411,7 +8426,7 @@ class Panel(ctk.CTk):
             self._render_page(page)
             return
         self.p_search_btn.configure(state="disabled")
-        self.p_status.configure(text="Loading…")
+        self._show_waiting(self.p_status, "Loading…")
         threading.Thread(
             target=self._profile_worker, args=(self._pg_profile, page), daemon=True
         ).start()

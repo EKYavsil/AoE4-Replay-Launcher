@@ -16,8 +16,6 @@ import gzip
 import json
 import logging
 import os
-import random
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -128,54 +126,39 @@ class _SourceUnavailable(Exception):
     source is exhausted."""
 
 
-# Waits before the 2nd and 3rd try of a request that failed on the network.
-_RETRY_WAITS = ((0.5, 1.5), (1.5, 3.0))
-
-
-def _get_json(url: str, retries: int = 3, timeout: int = 15, strict: bool = False) -> Any | None:
-    """GET and parse JSON, with exponential backoff.
+def _get_json(url: str, strict: bool = False, hurry: bool = True) -> Any | None:
+    """GET and parse JSON, waiting out a slow aoe4world.
 
     A clean HTTP 404 returns ``None`` (genuinely "not found"). A real failure
     (timeout, 429, 5xx, network, bad JSON) returns ``None`` when ``strict`` is
     False — build resolution treats it as a soft miss — or raises
     :class:`Aoe4WorldError` when ``strict`` is True, so the GUI can tell the user
-    the request failed instead of reporting "no results".
+    the request failed instead of reporting "no results". ``hurry`` is for requests
+    somebody is waiting for.
     """
-    detail = "couldn't reach aoe4world"
-    server_retried = False
-    for attempt in range(retries):
-        try:
-            status, body = nethttp.get(url, timeout=timeout, headers={"User-Agent": _UA})
-        except ratelimit.RateLimited as exc:
-            detail = str(exc)  # paused after a 429: asking again now is the problem
-            break
-        except Exception as exc:  # noqa: BLE001 - network/timeout: treat as a soft failure
-            detail = "couldn't reach aoe4world (check your connection)"
-            log.info("aoe4world request %s, attempt %d: %s: %s", url.split("?", 1)[0],
-                     attempt + 1, type(exc).__name__, exc)
+    try:
+        status, data = nethttp.get_patiently(
+            url, json.loads, headers={"User-Agent": _UA}, hurry=hurry
+        )
+    except ratelimit.RateLimited as exc:
+        detail = str(exc)  # paused after a 429: asking again now is the problem
+    except ValueError:
+        detail = "couldn't reach aoe4world (unexpected response)"
+    except TimeoutError:
+        detail = "aoe4world is not answering right now; try again in a few minutes"
+    except Exception as exc:  # noqa: BLE001 - network: treat as a soft failure
+        detail = "couldn't reach aoe4world (check your connection)"
+        log.info("aoe4world request %s: %s: %s", url.split("?", 1)[0],
+                 type(exc).__name__, exc)
+    else:
+        if status == 404:
+            return None  # not found is a real (empty) answer, not a failure
+        if status == 429:
+            detail = RATE_LIMIT_MSG
+        elif status >= 400:
+            detail = f"aoe4world returned an error (HTTP {status})"
         else:
-            if status == 404:
-                return None  # not found is a real (empty) answer, not a failure
-            if status == 429:
-                detail = RATE_LIMIT_MSG
-                break  # never press a server that asked us to slow down
-            if status >= 500:
-                detail = f"aoe4world returned an error (HTTP {status})"
-                if server_retried:
-                    break
-                server_retried = True  # a server hiccup gets one more try
-            elif status >= 400:
-                detail = f"aoe4world returned an error (HTTP {status})"
-                break  # the same request would get the same answer
-            else:
-                try:
-                    return json.loads(body)
-                except ValueError:
-                    detail = "couldn't reach aoe4world (unexpected response)"
-        if attempt + 1 < retries:
-            # Jittered, so requests that failed together don't retry together.
-            low, high = _RETRY_WAITS[min(attempt, len(_RETRY_WAITS) - 1)]
-            time.sleep(random.uniform(low, high))
+            return data
     # The path only: a query can hold a searched player name (the log filter
     # would mask it anyway).
     log.warning("aoe4world request %s failed: %s", url.split("?", 1)[0], detail)
@@ -509,7 +492,7 @@ def game_summary(
     ``strict`` raises :class:`Aoe4WorldError` when the request fails, so a caller
     can tell "try again later" from "aoe4world has no such game" (None).
     """
-    data = _get_json(f"{_API}/games/{game_id}", strict=strict)
+    data = _get_json(f"{_API}/games/{game_id}", strict=strict, hurry=False)
     if not isinstance(data, dict):
         return None
     pair = list(ids) if ids and len(ids) >= 2 else _opponent_ids(data)

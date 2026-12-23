@@ -469,7 +469,7 @@ class RecapTab:
             return
         self._token += 1
         self._set_busy(True)
-        self.status.configure(text="Resolving…")
+        self.panel._show_waiting(self.status, "Resolving…")
         token = self._token
 
         def worker() -> None:
@@ -514,14 +514,17 @@ class RecapTab:
             self.large.destroy()
         self.hint.configure(text=f"Preparing the {YEAR} recap…\nA busy year can take a minute.")
         self._show("hint")
-        self.status.configure(text="Loading games…")
+        self.panel._show_waiting(self.status, "Loading games…")
         _log.info("Recap requested for profile %s", profile_id)
 
         def progress(loaded: int, total: int | None) -> None:
             text = f"Loading games… {stats.number(loaded)}"
             if total:
                 text += f" / {stats.number(total)}"
-            self.panel.after(0, lambda: token == self._token and self.status.configure(text=text))
+            self.panel.after(
+                0,
+                lambda: token == self._token and self.panel._show_waiting(self.status, text),
+            )
 
         def worker() -> None:
             try:

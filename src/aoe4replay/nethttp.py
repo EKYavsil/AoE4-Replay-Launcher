@@ -24,10 +24,14 @@ import contextlib
 import http.client
 import logging
 import os
+import queue
+import random
 import selectors
 import socket
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from . import ratelimit
@@ -39,9 +43,29 @@ log = logging.getLogger(__name__)
 # guidance — long enough that a healthy first attempt usually wins on its own,
 # short enough that a dead IPv6 address never stalls the connection.
 _ATTEMPT_DELAY = 0.15
+_CONNECT_TIMEOUT = 15.0  # also for each step of the TLS handshake
+# A pooled connection the server had closed shows it within this long.
+_QUICK_FAILURE = 3.0
 _DEFAULT_PORT = {"https": 443, "http": 80}
 _MAX_IDLE_PER_HOST = 4
+# An idle connection older than this is not reused: after a sleep or a change of
+# network it can be dead without a sign, and a request on it waits out its timeout.
+_MAX_IDLE_SECONDS = 60.0
 _DEFAULT_UA = "aoe4-replay-launcher"
+
+
+@dataclass
+class _Try:
+    """How far one request of :func:`get_patiently` has come."""
+
+    first: bool
+    sent: float | None = None  # monotonic; None while the brake holds it back
+    connected: bool = False
+    answering: bool = False  # the answer has begun to arrive
+
+
+class Unreachable(OSError):
+    """No connection could be made, as opposed to a server that is slow to answer."""
 
 
 def _ordered_addresses(host: str, port: int) -> list[tuple]:
@@ -144,10 +168,12 @@ class _HappyEyeballsHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         timeout = self.timeout if isinstance(self.timeout, (int, float)) else 15.0
-        sock = happy_eyeballs_connect(self.host, self.port, timeout)
-        sock.settimeout(timeout)  # applies to the TLS handshake and later I/O
+        connect_timeout = min(timeout, _CONNECT_TIMEOUT)
+        sock = happy_eyeballs_connect(self.host, self.port, connect_timeout)
+        sock.settimeout(connect_timeout)  # for each step of the TLS handshake
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        self.sock.settimeout(timeout)
 
 
 def _close(conn) -> None:
@@ -164,22 +190,30 @@ class _Pool:
     """
 
     def __init__(self, max_idle: int = _MAX_IDLE_PER_HOST) -> None:
-        self._idle: dict[tuple[str, int], list[http.client.HTTPSConnection]] = {}
+        # host -> [(when it became idle, connection)], oldest first
+        self._idle: dict[
+            tuple[str, int], list[tuple[float, http.client.HTTPSConnection]]
+        ] = {}
         self._lock = threading.Lock()
         self._max_idle = max_idle
 
-    def acquire(self, host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
-        with self._lock:
-            bucket = self._idle.get((host, port))
-            if bucket:
-                return bucket.pop()
-        return _HappyEyeballsHTTPSConnection(host, port, timeout=timeout)
+    def acquire(self, host: str, port: int) -> http.client.HTTPSConnection | None:
+        expired = []
+        try:
+            with self._lock:
+                bucket = self._idle.get((host, port), [])
+                while bucket and time.monotonic() - bucket[0][0] > _MAX_IDLE_SECONDS:
+                    expired.append(bucket.pop(0)[1])
+                return bucket.pop()[1] if bucket else None
+        finally:
+            for conn in expired:
+                _close(conn)
 
     def release(self, host: str, port: int, conn: http.client.HTTPSConnection) -> None:
         with self._lock:
             bucket = self._idle.setdefault((host, port), [])
             if len(bucket) < self._max_idle:
-                bucket.append(conn)
+                bucket.append((time.monotonic(), conn))
                 return
         _close(conn)  # pool full: drop the surplus connection
 
@@ -187,12 +221,22 @@ class _Pool:
 _pool = _Pool()
 
 
-def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tuple[int, bytes]:
+def get(
+    url: str,
+    *,
+    timeout: float = 15.0,
+    headers: dict | None = None,
+    progress: _Try | None = None,
+) -> tuple[int, bytes]:
     """GET ``url`` and return ``(status, body)``.
 
     Reuses a pooled keep-alive connection when one is available, and transparently
     retries once on a fresh connection if a pooled one had been closed by the
-    server while idle. Raises on a genuine connect / transport failure.
+    server while idle, or if a fresh one failed. Raises :class:`Unreachable` when
+    no connection could be made, and another OSError on a transport failure.
+
+    ``progress`` is for :func:`get_patiently`, which does the repeating itself: only
+    a pooled connection found closed is then replaced here.
     """
     parts = urlsplit(url)
     host = parts.hostname
@@ -214,13 +258,30 @@ def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tupl
     # while one is paused after a 429); anything else is not braked.
     brake = ratelimit.host_key(url)
     ratelimit.acquire(brake)
+    if progress is not None:
+        progress.sent = time.monotonic()
     last_exc: Exception | None = None
     for attempt in range(2):
         began = time.monotonic()
-        conn = _pool.acquire(host, port, timeout)
+        may_reuse = attempt == 0 and (progress is None or progress.first)
+        pooled = _pool.acquire(host, port) if may_reuse else None
+        conn = pooled or _HappyEyeballsHTTPSConnection(host, port, timeout=timeout)
         try:
+            if pooled is None:
+                try:
+                    conn.connect()
+                except OSError as exc:
+                    raise Unreachable(f"{type(exc).__name__}: {exc}") from exc
+                if progress is not None:
+                    progress.connected = True
+            else:
+                pooled.sock.settimeout(timeout)
             conn.request("GET", path, headers=request_headers)
             resp = conn.getresponse()
+            if progress is not None:
+                progress.answering = True
+                if conn.sock is not None:  # None: the whole answer is here already
+                    conn.sock.settimeout(_STALLED_AFTER)
             body = resp.read()  # drain fully so the socket can be reused
             status = resp.status
             ratelimit.report(brake, status, resp.getheader("Retry-After"))
@@ -238,5 +299,122 @@ def get(url: str, *, timeout: float = 15.0, headers: dict | None = None) -> tupl
             last_exc = exc
             log.debug("GET %s%s failed on attempt %d: %s: %s", host, parts.path,
                       attempt + 1, type(exc).__name__, exc)
+            quick = time.monotonic() - began <= _QUICK_FAILURE
+            if progress is not None:
+                progress.answering = False
+                if pooled is None or not quick:
+                    break
     assert last_exc is not None  # the loop either returns or records an exception
     raise last_exc
+
+
+# ---- a server that may be slow -----------------------------------------------------
+
+_MAX_TRIES = 6
+_NEXT_TRY_AFTER = 8.0       # an unanswered request gets company after this long
+_NEXT_TRY_UNHURRIED = 12.0  # ... or this long, when nobody is waiting for it
+_RETRY_WAIT = (0.5, 1.5)    # ... and a failed one is repeated after this long
+_NOBODY_AFTER = 40.0        # give up if no connection could be made by then
+_NO_ANSWER_AFTER = 75.0     # ... or if connected, but nothing was answered
+_POLL = 0.05                # how often the waiting thread looks at all this
+_LAST_CHANCE = 30.0         # what still runs when no more are sent gets this long
+_STALLED_AFTER = 15.0       # an answer that stops arriving for this long has failed
+
+
+def get_patiently(
+    url: str,
+    parse: Callable[[bytes], object],
+    *,
+    headers: dict | None = None,
+    hurry: bool = True,
+) -> tuple[int, object]:
+    """:func:`get` for a server that is sometimes slow and sometimes drops requests.
+
+    A request without an answer is left running and sent once more beside it; the
+    first answer wins. So a slow answer is never thrown away, and a lost request
+    costs seconds. After two server errors or a 429 no more are sent, and that is the
+    result unless a request still running brings an answer. Without ``hurry`` a slow
+    server is spared most of the second requests.
+
+    Returns the status and, below 400, the parsed body; a body ``parse`` rejects with
+    a ValueError counts as a failed request. All times start when a request has
+    passed the brake.
+    """
+    results: queue.Queue = queue.Queue()
+    interval = _NEXT_TRY_AFTER if hurry else _NEXT_TRY_UNHURRIED
+    tries: list[_Try] = []
+    running: list[_Try] = []
+    unreachable = server_errors = rejected = 0
+    outcome: tuple[int, object] | Exception | None = None  # if no answer comes
+    may_try = True
+    stopped: float | None = None  # when may_try became False
+    started = time.monotonic()
+    retry_at: float | None = started
+
+    def ask(this: _Try) -> None:
+        try:
+            status, body = get(url, timeout=_NO_ANSWER_AFTER, headers=headers, progress=this)
+            results.put((this, (status, parse(body) if status < 400 else None)))
+        except Exception as exc:  # noqa: BLE001 - handed to the waiting caller
+            results.put((this, exc))
+
+    while True:
+        now = time.monotonic()
+        answering = any(this.answering for this in running)
+        began = tries[0].sent if tries else None
+        last_sent = tries[-1].sent if tries else None  # None: held back by the brake
+        limit = _NO_ANSWER_AFTER if any(this.connected for this in tries) else _NOBODY_AFTER
+        over = began is not None and now - began >= limit and not answering
+        waited_out = stopped is not None and now - stopped >= _LAST_CHANCE and not answering
+        due = (retry_at is not None and now >= retry_at) or (
+            bool(running) and last_sent is not None and now >= last_sent + interval
+        )
+        # Once an answer is arriving, a second one would only share its bandwidth.
+        if may_try and due and not over and not answering and len(tries) < _MAX_TRIES:
+            this = _Try(first=not tries)
+            tries.append(this)
+            running.append(this)
+            retry_at = None
+            threading.Thread(target=ask, args=(this,), daemon=True).start()
+        elif waited_out or (
+            not running and (over or not may_try or len(tries) >= _MAX_TRIES)
+        ):
+            break
+        elif over and last_sent is not None and now - last_sent >= interval:
+            break  # the last request has had its chance too
+        try:
+            this, result = results.get(timeout=_POLL)
+        except queue.Empty:
+            continue
+        running.remove(this)
+        if isinstance(result, tuple) and result[0] < 500 and result[0] != 429:
+            return result
+        # What the server said tells more than a connection that failed.
+        if not isinstance(outcome, tuple) or isinstance(result, tuple):
+            outcome = result
+        if isinstance(result, ratelimit.RateLimited) or (
+            isinstance(result, tuple) and result[0] == 429
+        ):
+            outcome = result
+            may_try = False
+        elif isinstance(result, tuple):
+            server_errors += 1
+            may_try = may_try and server_errors < 2
+        elif isinstance(result, ValueError):
+            rejected += 1
+            may_try = may_try and rejected < 3
+        elif isinstance(result, Unreachable):
+            unreachable += 1
+            if unreachable >= 3 and time.monotonic() - started < _NEXT_TRY_AFTER:
+                may_try = False  # offline or refused: that will not change in a moment
+        if not may_try:
+            stopped = stopped or time.monotonic()
+        elif not running:
+            retry_at = time.monotonic() + random.uniform(*_RETRY_WAIT)
+    if isinstance(outcome, tuple):
+        return outcome
+    if isinstance(outcome, (ratelimit.RateLimited, ValueError)):
+        raise outcome
+    if any(this.connected for this in tries):
+        raise TimeoutError("connected, but no answer") from outcome
+    raise Unreachable(str(outcome or "no connection")) from outcome

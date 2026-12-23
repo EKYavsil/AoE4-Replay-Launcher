@@ -108,5 +108,5 @@ def summary_url(profile_id: int, game_id: int) -> str:
 
 def match_summary(profile_id: int, game_id: int) -> dict | None:
     """The match summary when aoe4world has one for this game; otherwise None."""
-    data = aoe4world._get_json(summary_url(profile_id, game_id), retries=2)
+    data = aoe4world._get_json(summary_url(profile_id, game_id))
     return data if valid_summary(data, game_id, profile_id) else None
