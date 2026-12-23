@@ -107,6 +107,11 @@ def test_contentindex_tolerates_corrupt_lines() -> None:
 # their mods beside the live folder on most launches and never cleaning it up.
 
 
+@pytest.fixture(autouse=True)
+def _no_game(monkeypatch):
+    monkeypatch.setattr(launch, "is_game_running", lambda: False)
+
+
 class _ModsCfg:
     """Stand-in for Config: the mods helpers only read ``mods_dir``."""
 

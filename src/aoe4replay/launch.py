@@ -13,6 +13,7 @@ import contextlib
 import csv
 import ctypes
 import filecmp
+import functools
 import json
 import logging
 import os
@@ -43,6 +44,8 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console pop-ups un
 # after we ask Steam to launch it, before giving up. The subsequent wait for it to
 # exit is unbounded — a replay can run a long time.
 _GAME_APPEAR_TIMEOUT = 180
+# While a replay plays, how often to check that Steam is still there to report its end.
+_STEAM_GONE_CHECK_MS = 30_000
 # Steam writes localconfig.vdf as it shuts down; on some machines the process leaves
 # the task list a moment before that flush lands on disk. Wait this long after Steam
 # is gone before writing our LaunchOptions, so Steam's trailing flush can't overwrite
@@ -401,7 +404,16 @@ def _wait_for_steam_running_state(
             )
             if rc != 0:
                 break
-            kernel32.WaitForSingleObject(wintypes.HANDLE(event), wait_ms)
+            if deadline is not None or target:
+                kernel32.WaitForSingleObject(wintypes.HANDLE(event), wait_ms)
+                continue
+            while kernel32.WaitForSingleObject(wintypes.HANDLE(event), _STEAM_GONE_CHECK_MS):
+                if not steam_app_running(app_id):
+                    break
+                # Steam clears the flag; if it was killed, nobody ever will.
+                if not _process_running("steam.exe") and not is_game_running():
+                    log.warning("Steam and the game are gone; no longer waiting")
+                    return True
     finally:
         with contextlib.suppress(Exception):
             key.Close()
@@ -1266,6 +1278,50 @@ _BACKUP_PREFIX = "mods_"
 _CONFLICT_SUFFIX = ".replay-conflict-"
 
 
+_mods_lock = threading.RLock()
+
+
+def _moves_mods(function):
+    """One move of the mods folder at a time: a recovery never overlaps a launch."""
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with _mods_lock:
+            return function(*args, **kwargs)
+
+    return wrapper
+
+
+class _PlaySession(contextlib.ContextDecorator):
+    """Entered from before a launch moves the mods aside until they are back."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._closing = False
+
+    def __enter__(self) -> None:
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("The launcher is closing.")
+            self._active += 1
+
+    def __exit__(self, *_exc) -> None:
+        with self._lock:
+            self._active -= 1
+
+    def must_finish(self) -> bool:
+        """Ask before exiting. True while a launch is under way: the process has to
+        stay until it ends. After False no launch can begin any more, so the mods
+        cannot be moved during the exit."""
+        with self._lock:
+            if not self._active:
+                self._closing = True
+            return bool(self._active)
+
+
+play_session = _PlaySession()
+
+
 @dataclass
 class ModsState:
     original: Path
@@ -1279,6 +1335,7 @@ def _disabled_mods_root(cfg: Config) -> Path:
     return cfg.mods_dir.parent / _DISABLED_MODS_DIR
 
 
+@_moves_mods
 def disable_user_mods(cfg: Config) -> ModsState | None:
     if not cfg.mods_dir.exists():
         return None
@@ -1329,12 +1386,39 @@ def _sweep_conflict_dirs(cfg: Config) -> None:
                          extra=CONSOLE)
 
 
+def _settle_backup(cfg: Config, backup: Path) -> None:
+    """A backup beside mods that are in place: the game fetched its subscriptions
+    again, but not the mods added by hand. Those go back; what is live is never
+    replaced. The backup goes once the live folder holds all of it."""
+    try:
+        for rel in sorted(_archives_relative_to(backup)):
+            target = cfg.mods_dir / rel
+            if "subscriptions" in rel.parts or target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            partial = target.with_name(target.name + ".part")
+            shutil.copy2(backup / rel, partial)
+            partial.replace(target)
+            log.info("Put back a mod the game does not download itself: %s", rel.name)
+        if all(_same_contents(backup / rel, cfg.mods_dir / rel)
+               for rel in _archives_relative_to(backup)):
+            shutil.rmtree(backup, ignore_errors=True)
+            log.info("Removed mods backup %s: all of it is in place", backup.name)
+        else:
+            log.info("Keeping mods backup %s: it holds mods you don't have", backup.name)
+    except OSError:
+        log.warning("Could not settle the mods backup %s", backup.name, exc_info=True)
+
+
+@_moves_mods
 def recover_user_mods(cfg: Config) -> None:
     """Restore mods left disabled by a crash or a forced close mid-launch.
 
-    Called at startup: if a disabled-mods backup is lying around and the live
-    mods folder is missing or only the game's empty skeleton, move the newest
-    backup back. Real user files already in place are never overwritten.
+    Called at startup and when a game closes. Nothing is moved while a game runs:
+    it may be the replay the mods were moved aside for. If the live mods folder is
+    missing or only the game's empty skeleton, the newest backup is moved back.
+    Real user files already in place are never overwritten; a backup beside them
+    only gives back what the game cannot download (see :func:`_settle_backup`).
     """
     _sweep_conflict_dirs(cfg)
     root = _disabled_mods_root(cfg)
@@ -1346,14 +1430,16 @@ def recover_user_mods(cfg: Config) -> None:
     )
     if not backups:
         return
+    if is_game_running():
+        log.info("Mods recovery postponed: the game is running")
+        return
     # "Holds a file" used to stand in for "holds the user's mods", but the game
     # recreates the folder with bookkeeping files in it, so a single stray file was
     # enough to make this bail — leaving a crashed session's mods disabled forever.
     # Ask whether a real mod archive is there instead.
     if replaymods.mods_in(cfg.mods_dir):
-        # the user's mods are in place; leave the backups for manual review
-        log.info("Found %d disabled-mods backup(s) but mods are in place; leaving them",
-                 len(backups))
+        for backup in backups:
+            _settle_backup(cfg, backup)
         return
     newest = backups[0]
     try:
@@ -1419,6 +1505,7 @@ def _merge_new_archives(recreated: Path, backup: Path) -> int:
     return kept
 
 
+@_moves_mods
 def restore_user_mods(state: ModsState | None) -> None:
     if state is None or not state.disabled.exists():
         return
@@ -1452,6 +1539,7 @@ def restore_user_mods(state: ModsState | None) -> None:
     log.info("AOE4 user mods restored.", extra=CONSOLE)
 
 
+@play_session
 def launch_replay_via_steam(
     cfg: Config,
     replay_name: str,
@@ -1497,6 +1585,7 @@ def launch_replay_via_steam(
         restore_user_mods(mods_state)
 
 
+@play_session
 def launch_replay(
     cfg: Config,
     launch_dir: Path,

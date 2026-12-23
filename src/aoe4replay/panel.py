@@ -1180,6 +1180,7 @@ class Panel(ctk.CTk):
 
         self._searching = False
         self._playing = False
+        self._closed_hidden = False  # closed by the user, waiting for the game to end
         self._game_running = False  # AoE4 open per the Steam registry -> lock actions
         self._game_open_notice = False  # the red "close the game" line is on screen
         self._game_watcher = None  # event-driven watcher of the Steam "running" value
@@ -4587,6 +4588,9 @@ class Panel(ctk.CTk):
         each on its own line and clickable when it has a url, for a dialog that
         names things the reader may want to open. ``tail`` is a second block of
         message text placed after them."""
+        if self._closed_hidden:  # nobody could answer it
+            _log.info("Dialog not shown, the window is closed: %s", title)
+            return None
         prev_grab = None
         with contextlib.suppress(Exception):
             prev_grab = self.grab_current()
@@ -9172,6 +9176,12 @@ class Panel(ctk.CTk):
             return
         self._game_running = running
         self._apply_action_lock()
+        if not running and not self._playing:
+            # Mods left aside by a session that ended early, not put back at
+            # startup because the game was still open.
+            threading.Thread(
+                target=launch.recover_user_mods, args=(self.cfg,), daemon=True
+            ).start()
 
     def _delete(self, path: Path) -> None:
         if self._replay_actions_locked():
@@ -9913,6 +9923,37 @@ class Panel(ctk.CTk):
             self.destroy()
 
     def _on_close(self) -> None:
+        """Close the window; during a replay the process stays until it is over."""
+        if self._closed_hidden:
+            return
+        if self._playing and launch.play_session.must_finish():
+            self._close_hidden()
+            return
+        self._exit_panel()
+
+    def _close_hidden(self) -> None:
+        """Hide the window. ``_play_finished`` exits once the game has closed and the
+        mods moved aside for the replay are back."""
+        _log.info("Window closed during a replay; exiting when the game has closed")
+        self._closed_hidden = True
+        self._cancel_window_resize()
+        self._hide_roster_tip()
+        self._close_chat_window()
+        for child in list(self.winfo_children()):
+            if isinstance(child, theme.Dialog):
+                child.destroy()
+        self.withdraw()
+        _listen_for_show(lambda shown: self.after(0, self._show_again, shown))
+
+    def _show_again(self, shown: Callable[[], None]) -> None:
+        _log.info("Window shown again")
+        self._closed_hidden = False
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        shown()  # only now: unanswered, the new process opens a window itself
+
+    def _exit_panel(self) -> None:
         _log.info("Window closing%s", " during a replay or download" if self._playing else "")
         self._ui_guard.stop()
         self._cancel_window_resize()
@@ -9951,6 +9992,10 @@ class Panel(ctk.CTk):
         self._set_playing(False)
         self._playing_name = ""
         self._cancel_event = None
+        if self._closed_hidden:  # nobody is looking: no dialogs, just leave
+            _log.info("The replay is over; exiting now")
+            self._exit_panel()
+            return
         self._stop_notice_spin()
         self._show_cancel(False)
         for btn in self._play_buttons:
@@ -10079,9 +10124,53 @@ class Panel(ctk.CTk):
 
 
 _single_instance_handle = None  # kept alive for the process lifetime
+_INSTANCE_NAME = "AoE4ReplayLauncher_SingleInstance"
 
 
-def _acquire_single_instance(name: str = "AoE4ReplayLauncher_SingleInstance") -> bool:
+def _events():
+    """kernel32 with the event functions declared."""
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateEventW.restype = kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_wchar_p)
+    kernel32.CreateEventW.argtypes = (
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p)
+    for name in ("SetEvent", "CloseHandle"):
+        getattr(kernel32, name).argtypes = (ctypes.c_void_p,)
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+    return kernel32
+
+
+def _listen_for_show(show: Callable[[Callable[[], None]], None]) -> None:
+    """Call ``show`` when the launcher is started again (see :func:`_show_hidden`)."""
+    kernel32 = _events()
+    asked = kernel32.CreateEventW(None, 0, 0, _INSTANCE_NAME + "_Show")
+    shown = kernel32.CreateEventW(None, 0, 0, _INSTANCE_NAME + "_Shown")
+
+    def wait() -> None:
+        kernel32.WaitForSingleObject(asked, 0xFFFF_FFFF)
+        kernel32.CloseHandle(asked)
+        with contextlib.suppress(RuntimeError, tk.TclError):  # exiting just now
+            show(lambda: (kernel32.SetEvent(shown), kernel32.CloseHandle(shown)))
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def _show_hidden() -> bool:
+    """Ask a launcher that was closed during a replay to show its window."""
+    kernel32 = _events()
+    asked = kernel32.OpenEventW(2, 0, _INSTANCE_NAME + "_Show")
+    shown = kernel32.OpenEventW(0x100000, 0, _INSTANCE_NAME + "_Shown")
+    if not asked or not shown:
+        return False
+    ctypes.windll.user32.AllowSetForegroundWindow(-1)
+    kernel32.SetEvent(asked)
+    answered = kernel32.WaitForSingleObject(shown, 3000) == 0
+    kernel32.CloseHandle(asked)
+    kernel32.CloseHandle(shown)
+    return answered
+
+
+def _acquire_single_instance(name: str | None = None) -> bool:
     """True if we hold the single-instance lock; False if another panel has it.
 
     Uses a named Windows mutex: the OS releases it automatically when the process
@@ -10094,7 +10183,7 @@ def _acquire_single_instance(name: str = "AoE4ReplayLauncher_SingleInstance") ->
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, name)
+        handle = kernel32.CreateMutexW(None, False, name or _INSTANCE_NAME)
         already = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
     except Exception:  # noqa: BLE001 - never block startup on a lock check failure
         _log.warning("Single-instance check failed; opening anyway", exc_info=True)
@@ -10103,6 +10192,7 @@ def _acquire_single_instance(name: str = "AoE4ReplayLauncher_SingleInstance") ->
         _log.warning("Single-instance lock could not be created; opening anyway")
         return True
     if already:
+        kernel32.CloseHandle(handle)
         return False
     _single_instance_handle = handle  # hold it open so the lock stays for our lifetime
     return True
@@ -10137,7 +10227,13 @@ def run(cfg: Config) -> None:
             0x10,
         )
         return
-    if not _acquire_single_instance():
+    alone = _acquire_single_instance()
+    if not alone:
+        if _show_hidden():
+            _log.info("The launcher was still waiting for a replay to end; showing it")
+            return
+        alone = _acquire_single_instance()  # it may have exited just now
+    if not alone:
         import ctypes
 
         _log.info("Another panel is already open; this one closes")
