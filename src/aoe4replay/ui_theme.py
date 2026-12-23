@@ -120,6 +120,19 @@ def panel_style(*, strong: bool = False) -> dict[str, object]:
     }
 
 
+class Dialog(ctk.CTkToplevel):
+    """A secondary window that shows the application's default icon.
+
+    Tk never frees the handles of an icon file set on a single window (66 GDI
+    objects each time, out of the 10,000 a process may hold), so a dialog sets
+    none and Windows falls back to the default the main window registered.
+    """
+
+    def iconbitmap(self, *_args, **_kwargs) -> None:
+        """Do nothing: customtkinter calls this 200 ms after a window is created
+        to put its own logo on it, possibly before the constructor returns."""
+
+
 class OrnateRule(tk.Canvas):
     """Responsive double-line divider with an AoE4-style centre diamond."""
 

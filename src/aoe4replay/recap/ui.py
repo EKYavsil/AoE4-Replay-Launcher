@@ -98,10 +98,9 @@ def poster_dialog(panel: Panel) -> object:
             buttons=_NOTICE_CHOICES,
         )
 
-    win = ctk.CTkToplevel(panel)
+    win = theme.Dialog(panel)
     win.withdraw()
     win.title(f"AoE4 {YEAR} Recap")
-    panel._apply_icon_to_window(win)
     win.resizable(False, False)
     win.configure(fg_color=theme.BG)
     win.transient(panel)
@@ -775,7 +774,7 @@ def zip_name_part(name: str) -> str:
     return "".join(ch for ch in name if ch.isalnum() or ch in "-_ ").strip()
 
 
-class LargePage(ctk.CTkToplevel):
+class LargePage(theme.Dialog):
     """One page as large as the screen allows, centred on the launcher window.
 
     A click or Escape closes it; Left and Right turn the page underneath too.
@@ -786,7 +785,6 @@ class LargePage(ctk.CTkToplevel):
         self.panel = panel
         self.withdraw()
         self.title(f"AoE4 {YEAR} Recap")
-        panel._apply_icon_to_window(self)
         self.configure(fg_color=theme.BG)
         self.resizable(False, False)
         self.transient(panel)

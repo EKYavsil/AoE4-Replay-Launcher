@@ -498,7 +498,7 @@ def _match_text(s: dict) -> str:
     )
 
 
-class CalendarPopup(ctk.CTkToplevel):
+class CalendarPopup(theme.Dialog):
     """A small dark-themed month calendar; clicking a day calls on_pick(date)."""
 
     WEEKDAYS = ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
@@ -508,8 +508,6 @@ class CalendarPopup(ctk.CTkToplevel):
         self.title(title)
         self.configure(fg_color=PANEL)
         self.resizable(False, False)
-        if hasattr(parent, "_apply_icon_to_window"):
-            parent._apply_icon_to_window(self)
         self.on_pick = on_pick
         self._view = (initial or date.today()).replace(day=1)
         self._bold = theme.font(13, weight="bold")
@@ -1362,9 +1360,8 @@ class Panel(ctk.CTk):
     # ---- Steam sign-in ----------------------------------------------------
 
     def _prompt_steam_login(self, on_success=None) -> None:
-        win = ctk.CTkToplevel(self)
+        win = theme.Dialog(self)
         win.title("Connect your Steam account")
-        self._apply_icon_to_window(win)
         win.resizable(False, False)
         win.configure(fg_color=BG)
         win.transient(self)
@@ -4428,10 +4425,9 @@ class Panel(ctk.CTk):
             self._info_window.lift()
             return
 
-        window = ctk.CTkToplevel(self)
+        window = theme.Dialog(self)
         self._info_window = window
         window.title("About")
-        self._apply_icon_to_window(window)
         window.geometry("560x720")
         window.resizable(False, False)
         window.configure(fg_color=BG)
@@ -4595,9 +4591,8 @@ class Panel(ctk.CTk):
         with contextlib.suppress(Exception):
             prev_grab = self.grab_current()
         owner = prev_grab if prev_grab is not None and prev_grab.winfo_exists() else self
-        win = ctk.CTkToplevel(owner)
+        win = theme.Dialog(owner)
         win.title(title)
-        self._apply_icon_to_window(win)
         win.resizable(False, False)
         win.configure(fg_color=BG)
         # A nested message (notably Steam privacy) belongs to the currently
@@ -4812,10 +4807,9 @@ class Panel(ctk.CTk):
         full: fullchat.FullChat | None = None,
     ) -> None:
         self._close_chat_window()
-        win = ctk.CTkToplevel(self)
+        win = theme.Dialog(self)
         self._chat_window = win
         win.title("Match chat")
-        self._apply_icon_to_window(win)
         # A borderless popover with rounded corners: the window itself is the
         # see-through key colour, and the rounded shell is drawn on top of it.
         win.overrideredirect(True)
@@ -5143,12 +5137,9 @@ class Panel(ctk.CTk):
 
         customtkinter installs its own default icon shortly after the window is
         created, so apply ours now and again after a short delay so it sticks.
+        It is also registered once as the default every dialog falls back to
+        (see :class:`ui_theme.Dialog`).
         """
-        self._apply_icon_to_window(self)
-
-    def _apply_icon_to_window(self, window: tk.Misc) -> None:
-        """Apply the application icon to a root or modal after CTk's own reset."""
-
         icon = ASSET_DIR / "app.ico"
         logo = ASSET_DIR / "logo.png"
         if not icon.is_file() and not logo.is_file():
@@ -5165,15 +5156,21 @@ class Panel(ctk.CTk):
 
         def _set() -> None:
             with contextlib.suppress(Exception):
-                if window.winfo_exists():
+                if self.winfo_exists():
                     if photo is not None:
-                        window.iconphoto(False, photo)
+                        self.iconphoto(False, photo)
                     if icon.is_file():
-                        window.iconbitmap(str(icon))
+                        self.iconbitmap(str(icon))
 
         _set()
-        window.after(80, _set)
-        window.after(300, _set)
+        try:
+            self.iconbitmap(default=str(icon))
+        except tk.TclError:  # no usable .ico: the logo serves as the default
+            if photo is not None:
+                with contextlib.suppress(tk.TclError):
+                    self.iconphoto(True, photo)
+        self.after(80, _set)
+        self.after(300, _set)
 
     def _asset_image(
         self, relative_path: str, size: tuple[int, int]
