@@ -101,10 +101,11 @@ def _clean_stale_workdirs(cfg: Config) -> None:
         return
     keep = {"builds", "saved_builds.json", "saved_builds.json.tmp"}
     for child in work.iterdir():
-        if child.name in keep:
+        if child.name in keep or child.name.startswith(buildcache.TRASH_PREFIX):
             continue
         if child.is_dir():
-            _force_rmtree(child)
+            if not buildcache.discard(cfg, child):
+                _force_rmtree(child)
         else:
             with contextlib.suppress(OSError):
                 child.unlink()
@@ -112,7 +113,8 @@ def _clean_stale_workdirs(cfg: Config) -> None:
 
 def clean_workspace(cfg: Config) -> None:
     """Public entry point for sweeping transient work dirs (panel calls this at
-    startup so leftover restore/download scratch dirs can't accumulate)."""
+    startup so leftover restore/download scratch dirs can't accumulate). The disk
+    space is freed by :func:`buildcache.empty_trash`."""
     _clean_stale_workdirs(cfg)
 
 
@@ -877,6 +879,7 @@ def _reconstruct_build(
     # them is real work the user would otherwise watch as a frozen line.
     rep.phase("cleanup")
     _clean_stale_workdirs(cfg)
+    buildcache.empty_trash(cfg)  # the new build may need the space
     work = _launch_work(cfg)
     run = uuid.uuid4().hex[:8]
     resticrepo.ensure_repo(cfg)

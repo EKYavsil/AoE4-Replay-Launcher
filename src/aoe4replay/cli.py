@@ -144,6 +144,7 @@ def watch(
         # which exists to prepare a build on purpose.
         try:
             buildcache.cleanup(cfg)
+            buildcache.empty_trash(cfg)
         except Exception:  # noqa: BLE001 - housekeeping; the watch itself went fine
             log.warning("Build cache cleanup after the replay failed", exc_info=True)
 

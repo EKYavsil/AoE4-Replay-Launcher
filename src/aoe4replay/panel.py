@@ -1297,6 +1297,7 @@ class Panel(ctk.CTk):
         # also sweep transient restore/download scratch dirs every launch — with the
         # build cache reconstructions are rarer, so they'd otherwise pile up
         startup_step("work folder cleanup", lambda: service.clean_workspace(self.cfg))
+        self._empty_trash()
         self._keep_asked: set[str] = set()  # builds we've offered to keep this session
         # clean unsaved composed builds when the panel closes too (frees disk sooner;
         # buildcache.cleanup itself skips while a game is running)
@@ -9468,6 +9469,7 @@ class Panel(ctk.CTk):
         def worker() -> None:
             error = None
             built = None
+            built_size = 0
             cancelled = False
             auth_failed = False
             began = time.monotonic()
@@ -9479,6 +9481,10 @@ class Panel(ctk.CTk):
                 _log.info("Playback of %s finished after %.0f s (%s)", path.name,
                           time.monotonic() - began,
                           f"reconstructed build {built}" if built else "installed build")
+                if built:  # for the question whether to keep it
+                    with contextlib.suppress(OSError):
+                        built_size = buildcache.delta_size(
+                            buildcache.build_dir(self.cfg, built))
             except service.DownloadCancelled:
                 cancelled = True  # user cancelled — not a failure, no error modal
                 _log.info("Playback of %s cancelled after %.0f s", path.name,
@@ -9495,7 +9501,7 @@ class Panel(ctk.CTk):
             self.after(
                 0,
                 lambda: self._play_finished(
-                    error, warning, built, cancelled, auth_failed, path
+                    error, warning, built, cancelled, auth_failed, path, built_size
                 ),
             )
 
@@ -9832,6 +9838,13 @@ class Panel(ctk.CTk):
         except Exception:  # noqa: BLE001 - the list below shows what is still there
             _log.warning("Removing saved build %s failed", build_id, exc_info=True)
         self._refresh_saved_builds()
+        self._empty_trash()
+
+    def _empty_trash(self) -> None:
+        """Delete discarded builds off the UI thread; closing waits for the rest."""
+        threading.Thread(
+            target=buildcache.empty_trash, args=(self.cfg,), daemon=True
+        ).start()
 
     def _delete_all_replays(self) -> None:
         if self._downloading or self._playing:
@@ -9979,6 +9992,10 @@ class Panel(ctk.CTk):
             except Exception:  # noqa: BLE001 - startup cleanup tries again
                 _log.warning("Build cache cleanup on close failed", exc_info=True)
         self.destroy()
+        # Deleting the files takes seconds. The window is gone by now, and the
+        # launcher can already be opened again.
+        _release_single_instance()
+        buildcache.empty_trash(self.cfg)
 
     def _play_finished(
         self,
@@ -9988,6 +10005,7 @@ class Panel(ctk.CTk):
         cancelled: bool = False,
         auth_failed: bool = False,
         path: Path | None = None,
+        built_size: int = 0,
     ) -> None:
         self._set_playing(False)
         self._playing_name = ""
@@ -10025,9 +10043,9 @@ class Panel(ctk.CTk):
             return
         self.status.configure(text="Ready.")
         if built_build_id:
-            self._maybe_offer_keep(built_build_id)
+            self._maybe_offer_keep(built_build_id, built_size)
 
-    def _maybe_offer_keep(self, build_id: str) -> None:
+    def _maybe_offer_keep(self, build_id: str, size: int) -> None:
         """Offer to keep a reconstructed build for instant future opens — at most
         once per build per session, and never if it is already saved."""
         if build_id in self._keep_asked:
@@ -10036,9 +10054,6 @@ class Panel(ctk.CTk):
             if buildcache.is_saved(self.cfg, build_id):
                 return
         self._keep_asked.add(build_id)  # asked once this session, whatever the answer
-        size = 0
-        with contextlib.suppress(Exception):
-            size = buildcache.delta_size(buildcache.build_dir(self.cfg, build_id))
         disk = f"about {self._fmt_size(size)} of" if size else "more"
         keep = self._confirm(
             "Keep this build for faster replays?",

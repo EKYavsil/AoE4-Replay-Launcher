@@ -22,6 +22,8 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -158,7 +160,9 @@ def delta_size(target_dir: Path) -> int:
 
 
 def _force_rmtree(path: Path) -> None:
-    def _on_error(func, p, _exc):
+    def _on_error(func, p, exc):
+        if isinstance(exc, FileNotFoundError):
+            return  # already gone, possibly deleted by another launcher process
         # Retry the original op (os.rmdir for dirs, os.unlink for files) after
         # clearing the read-only bit; not os.unlink, which fails on directories.
         try:
@@ -181,8 +185,40 @@ def _force_rmtree(path: Path) -> None:
     shutil.rmtree(path, onexc=lambda f, p, e: _on_error(f, p, e))
 
 
+# --- deleting in the background -------------------------------------------------
+#
+# A build has some 15,000 files, which take seconds to delete. It is first renamed,
+# which is instant and all or nothing, so its place is free at once and no build
+# is ever seen half deleted. The files go later, in :func:`empty_trash`.
+
+TRASH_PREFIX = "removing_"
+_trash_lock = threading.Lock()
+
+
+def discard(cfg: Config, path: Path) -> bool:
+    """Take ``path`` out of use. False if something in it is open: it is then left
+    complete, for a later cleanup."""
+    trash = cfg.project_root / "launch_work" / f"{TRASH_PREFIX}{uuid.uuid4().hex[:12]}"
+    try:
+        path.rename(trash)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        log.info("%s is in use, not removed yet: %s", path.name, exc)
+        return False
+    return True
+
+
+def empty_trash(cfg: Config) -> None:
+    """Delete everything discarded so far. Waits for a deletion already running."""
+    with _trash_lock:
+        for entry in (cfg.project_root / "launch_work").glob(f"{TRASH_PREFIX}*"):
+            with contextlib.suppress(OSError):
+                _force_rmtree(entry)
+
+
 def delete_build(cfg: Config, build_id: str) -> None:
-    """Remove a saved build: drop its saved mark and delete its composed dir.
+    """Remove a saved build: drop its saved mark and discard its composed dir.
 
     The restic delta is untouched, so a later replay just rebuilds it locally
     (no re-download)."""
@@ -199,15 +235,13 @@ def delete_build(cfg: Config, build_id: str) -> None:
         log.warning("Saved build %s: folder is outside the builds folder; not deleting",
                     build_id)
         return
-    if target.exists():
-        _force_rmtree(target)
-    with contextlib.suppress(OSError):
-        log.info("Saved build %s deleted%s", build_id,
-                 " (some files were left in place)" if target.exists() else "")
+    if discard(cfg, target):
+        log.info("Saved build %s removed", build_id)
 
 
 def cleanup(cfg: Config) -> None:
-    """Delete non-saved build dirs (session leftovers / crash leftovers).
+    """Discard non-saved build dirs (session leftovers / crash leftovers); the disk
+    space is freed by :func:`empty_trash`.
 
     Refuses to run if the saved list is unreadable (never risks a saved build),
     and skips everything while a game is running (a build dir may be in use)."""
@@ -226,13 +260,10 @@ def cleanup(cfg: Config) -> None:
     removed = left = 0
     for entry in root.iterdir():
         if entry.is_dir() and entry.name not in keep:
-            with contextlib.suppress(OSError):
-                _force_rmtree(entry)
-            with contextlib.suppress(OSError):
-                if entry.exists():
-                    left += 1
-                else:
-                    removed += 1
+            if discard(cfg, entry):
+                removed += 1
+            else:
+                left += 1
     if removed or left:
         log.info("Build cache cleanup: removed %d unsaved build(s)%s", removed,
-                 f", {left} could not be fully removed" if left else "")
+                 f", {left} in use, not removed" if left else "")
