@@ -306,3 +306,41 @@ def test_the_header_holds_every_tab_in_order_without_overlap() -> None:
     assert panel._TAB_ORDER[-2:] == (ui.TAB_NAME, "Saved builds")
     assert (slots[0][1], slots[-1][2]) == (6, 772)
     assert all(a[2] < b[1] for a, b in zip(slots, slots[1:], strict=False))
+
+
+class Label:
+    """A header label: its width, and whether it is shown."""
+
+    shown = True
+
+    def cget(self, _option: str) -> int:
+        return 111
+
+    def place(self, **_where: int) -> None:
+        self.shown = True
+
+    def place_forget(self) -> None:
+        self.shown = False
+
+
+@pytest.mark.parametrize("width", range(1180, 2100, 20))
+def test_the_header_tabs_cover_neither_the_name_nor_the_window_buttons(width: int) -> None:
+    host = SimpleNamespace(
+        _chrome_strip_w=250,
+        header_nav=SimpleNamespace(cget=lambda _option: "780"),
+        _header_nav_geometry=lambda: (("first", 6, 140), ("last", 640, 772)),
+        brand_title_label=Label(),
+        brand_subtitle_label=Label(),
+    )
+    compact = width < 1600
+    host._header_nav_offset = panel.Panel._header_nav_offset_at(host, width, compact)
+    canvas = width / 2 + host._header_nav_offset - 390
+    left, right = canvas + 6, canvas + 772
+    assert right <= width - 250
+    if not compact:
+        assert left >= 500  # the logo and the name are one picture here
+        return
+    panel.Panel._place_compact_brand_text(host, width)
+    assert host.brand_title_label.shown is host.brand_subtitle_label.shown
+    assert left >= (112 + 111 if host.brand_title_label.shown else 106)
+    assert host.brand_title_label.shown or width < 1300

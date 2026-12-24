@@ -2571,7 +2571,7 @@ class Panel(ctk.CTk):
             self._resize_responsive_pending = True
             return
         compact = event.width < 1600
-        compact_nav = event.width < 1800
+        nav_offset = self._header_nav_offset_at(event.width, compact)
         # Every search box in every tab is this wide: Profile Games, Custom
         # Games, both Head to Head boxes and the downloaded-replays search.
         if compact:
@@ -2581,7 +2581,7 @@ class Panel(ctk.CTk):
         else:
             profile_control_width = 240
         h2h_entry_width = profile_control_width
-        signature = (compact, compact_nav, profile_control_width, h2h_entry_width)
+        signature = (compact, nav_offset, profile_control_width, h2h_entry_width)
         previous_signature = self._responsive_signature
         if signature == previous_signature:
             return
@@ -2644,15 +2644,6 @@ class Panel(ctk.CTk):
                     )
             self._place_notification_bar(compact=compact)
         if compact:
-            if nav_changed:
-                # The 500 px brand lockup is hidden at this density, so the tab
-                # canvas can stay centred — except near the 1180 px minimum window,
-                # where centring would slide its right edge under the window
-                # controls. Nudge left by exactly the overlap, and only then.
-                slack = (
-                    (event.width - self._chrome_strip_w) - (event.width / 2 + 390) - 8
-                )
-                self._place_header_nav(min(0, round(slack)), event.width)
             if density_changed:
                 self.reference_brand_label.place_forget()
                 self._set_scrollbar_visible(
@@ -2674,7 +2665,6 @@ class Panel(ctk.CTk):
                     width=compact_brand_size[0],
                     height=compact_brand_size[1],
                 )
-                self.brand_title_label.place_configure(x=112, y=27)
                 compact_subtitle = self._gold_text_image("REPLAY LAUNCHER", 10)
                 compact_subtitle_size = compact_subtitle.cget("size")
                 self.brand_subtitle_label.configure(
@@ -2683,15 +2673,7 @@ class Panel(ctk.CTk):
                     width=compact_subtitle_size[0],
                     height=compact_subtitle_size[1],
                 )
-                self.brand_subtitle_label.place_configure(x=112, y=62)
         else:
-            if nav_changed:
-                # The brand lockup occupies x 0-500 whatever the window width, so
-                # the nav is nudged right by however much centring would push its
-                # first title under it — which is nothing once the window is wide
-                # enough, where the original -44 reference offset takes over again.
-                offset = max(-44, round(886 - event.width / 2))
-                self._place_header_nav(offset, event.width)
             if density_changed:
                 self.reference_brand_label.place(x=0, y=-5)
                 self.reference_brand_label.lift()
@@ -2727,6 +2709,10 @@ class Panel(ctk.CTk):
                 )
                 self.brand_subtitle_label.place_configure(x=142, y=63)
 
+        if nav_changed:
+            self._place_header_nav(nav_offset, event.width)
+            if compact:
+                self._place_compact_brand_text(event.width)
         if density_changed:
             live_headers = []
             for label, normal_width, compact_width in self._responsive_headers:
@@ -4386,6 +4372,36 @@ class Panel(ctk.CTk):
                 return "break"
         self._start_title_drag(event)  # empty strip acts like the title bar
         return None
+
+    def _header_nav_offset_at(self, width: int, compact: bool) -> int:
+        """How far from the window's centre the tabs belong at this width."""
+
+        if compact:
+            # The 500 px brand lockup is hidden at this density, so the tab
+            # canvas can stay centred — except near the 1180 px minimum window,
+            # where centring would slide its right edge under the window
+            # controls. Nudge left by exactly the overlap, and only then.
+            slack = (width - self._chrome_strip_w) - (width / 2 + 390) - 8
+            return min(0, round(slack))
+        # The brand lockup occupies x 0-500 whatever the window width, so
+        # the nav is nudged right by however much centring would push its
+        # first title under it — which is nothing once the window is wide
+        # enough, where the original -44 reference offset takes over again.
+        return max(-44, round(886 - width / 2))
+
+    def _place_compact_brand_text(self, width: int) -> None:
+        """Show the name beside the logo, or the logo alone where the tabs need
+        its place."""
+
+        x = 112
+        text_end = x + self.brand_subtitle_label.cget("width")
+        nav_left = width / 2 + self._header_nav_offset - int(self.header_nav.cget("width")) / 2
+        if nav_left + self._header_nav_geometry()[0][1] >= text_end + 8:
+            self.brand_title_label.place(x=x, y=27)
+            self.brand_subtitle_label.place(x=x, y=62)
+        else:
+            self.brand_title_label.place_forget()
+            self.brand_subtitle_label.place_forget()
 
     def _place_header_nav(self, offset: int, header_width: int) -> None:
         """Place the nav canvas, keeping its backdrop crop in step."""
