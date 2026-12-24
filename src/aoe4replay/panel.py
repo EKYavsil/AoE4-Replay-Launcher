@@ -110,7 +110,6 @@ from . import (  # noqa: E402
     nethttp,
     progress,
     ratelimit,
-    recap,  # recap
     replay,
     replaychat,
     replaymods,
@@ -122,8 +121,6 @@ from . import (  # noqa: E402
 from . import (  # noqa: E402
     ui_theme as theme,
 )
-from .recap import saved as recap_saved  # noqa: E402  # recap
-from .recap import ui as recap_ui  # noqa: E402  # recap
 
 # ---- palette / glyphs -----------------------------------------------------
 
@@ -240,19 +237,12 @@ def _result_column_bounds(
     return tuple(bounds)
 
 
-def _metallic_gold_from_mask(
-    mask: Image.Image,
-    *,
-    outline: bool = True,
-    top: tuple[int, int, int] = (255, 226, 132),
-    bottom: tuple[int, int, int] = (178, 78, 24),
-) -> Image.Image:
+def _metallic_gold_from_mask(mask: Image.Image, *, outline: bool = True) -> Image.Image:
     """Fill an antialiased text mask with a restrained, embossed gold finish.
 
     Lettering uses one uninterrupted transition from a pale upper gold to a
     redder lower bronze. Keeping this treatment in one helper gives every
-    heading the same metallic finish; ``top`` and ``bottom`` give the same
-    finish in other colours.
+    heading the same metallic finish.
     """
 
     mask = mask.convert("L")
@@ -261,8 +251,8 @@ def _metallic_gold_from_mask(
     if not mask.getbbox():
         return result
 
-    top_gold = top
-    bottom_bronze = bottom
+    top_gold = (255, 226, 132)
+    bottom_bronze = (178, 78, 24)
     gradient = Image.new("RGBA", mask.size)
     draw = ImageDraw.Draw(gradient)
     for y in range(height):
@@ -308,11 +298,8 @@ def _gold_text_raster(
     font_size: int,
     *,
     align: str = "left",
-    top: tuple[int, int, int] = (255, 226, 132),
-    bottom: tuple[int, int, int] = (178, 78, 24),
 ) -> Image.Image:
-    """Render crisp transparent Palatino lettering with the shared gold finish
-    (or the same finish between other ``top`` and ``bottom`` colours)."""
+    """Render crisp transparent Palatino lettering with the shared gold finish."""
 
     scale = 4
     font_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
@@ -341,7 +328,7 @@ def _gold_text_raster(
         spacing=spacing,
         align=align,
     )
-    gold = _metallic_gold_from_mask(mask, top=top, bottom=bottom)
+    gold = _metallic_gold_from_mask(mask)
     return gold.resize(
         (max(1, round(width / scale)), max(1, round(height / scale))),
         Image.Resampling.LANCZOS,
@@ -354,13 +341,6 @@ INFO_GITHUB_URL = "https://github.com/EKYavsil/AoE4-Replay-Launcher"
 # the notification path has to agree on the list, which is why it lives here
 # rather than being spelled out at each gate.
 _COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head")
-# recap: decided once per start, so the tab can't vanish under the user.
-_RECAP_ON = recap.is_active()
-# The header tabs, in order.
-_TAB_ORDER = ("Profile games", "Custom games", "Head-to-head", "Saved builds")
-if _RECAP_ON:  # recap: its tab comes last
-    _COUNTER_TABS += (recap.TAB_NAME,)
-    _TAB_ORDER += (recap.TAB_NAME,)
 
 # How long after a list's contents change no hover may open. Hit regions are
 # rebuilt the instant rows are drawn, and the pointer is often already resting
@@ -1350,12 +1330,6 @@ class Panel(ctk.CTk):
         ).start()
         # check for a newer app release in the background (Velopack auto-update)
         threading.Thread(target=self._check_for_updates, daemon=True).start()
-        if _RECAP_ON:  # recap
-            self.after(1200, lambda: recap_ui.show_startup_notice(self))
-        else:  # recap: once the period is over, its kept pages go too
-            threading.Thread(
-                target=recap_saved.forget, args=(self.cfg.project_root,), daemon=True
-            ).start()
         self._start_game_watch()  # lock Play/Delete while AoE4 is open (registry watch)
         # Minimizing the window drops an open roster tip. The handler sees every
         # child's <Unmap> too (the toplevel's tag is on all of them), so it acts
@@ -2618,8 +2592,7 @@ class Panel(ctk.CTk):
         profile_width = sizes["profile_control"]
         action_width = sizes["profile_action"]
         if initial_layout or previous_signature[2] != profile_control_width:
-            recap_entries = (self.recap.entry,) if _RECAP_ON else ()  # recap
-            for box in (self.p_entry, self.c_entry, self.dl_search, *recap_entries):
+            for box in (self.p_entry, self.c_entry, self.dl_search):
                 box.configure(width=profile_width)
         if initial_layout or previous_signature[3] != h2h_entry_width:
             self.entry1.configure(width=sizes["h2h_entry"])
@@ -2947,27 +2920,15 @@ class Panel(ctk.CTk):
             "Head-to-head": "Head to Head",
             "Saved builds": "Saved Builds",
         }
-        if _RECAP_ON:  # recap
-            tab_titles[recap.TAB_NAME] = recap.TAB_NAME
-        # recap: five titles only fit the header at a smaller size.
-        nav_title_size = 21 if _RECAP_ON else 25
         for name, display_title in tab_titles.items():
             # Active and inactive states are derived from this exact same bold
             # 25 px mask. Only the metal colour changes, never size or weight.
             self._tab_active_images[name] = self._nav_title_photo(
-                display_title, active=True, size=nav_title_size
+                display_title, active=True
             )
             self._tab_inactive_images[name] = self._nav_title_photo(
-                display_title, active=False, size=nav_title_size
+                display_title, active=False
             )
-        if _RECAP_ON:  # recap: its title is red and green whether chosen or not
-            for active, images in (
-                (True, self._tab_active_images),
-                (False, self._tab_inactive_images),
-            ):
-                images[recap.TAB_NAME] = recap_ui.festive_title_photo(
-                    self, recap.TAB_NAME, nav_title_size, active=active
-                )
         self.header_nav.bind("<Button-1>", self._header_nav_click)
         self.header_nav.bind("<Key-Left>", self._header_nav_previous)
         self.header_nav.bind("<Key-Right>", self._header_nav_next)
@@ -3115,24 +3076,18 @@ class Panel(ctk.CTk):
         self.custom_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
         self.h2h_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
         self.saved_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
-        self.recap_tab = (  # recap
-            ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0) if _RECAP_ON else None
-        )
         for textured_tab in (
             self.tab_content,
             self.profile_tab,
             self.custom_tab,
             self.h2h_tab,
             self.saved_tab,
-            *((self.recap_tab,) if _RECAP_ON else ()),  # recap
         ):
             self._texture_frame(textured_tab)
         self._build_profile_tab(self.profile_tab)
         self._build_custom_tab(self.custom_tab)
         self._build_h2h_tab(self.h2h_tab)
         self._build_saved_tab(self.saved_tab)
-        if _RECAP_ON:  # recap
-            self.recap = recap_ui.RecapTab(self, self.recap_tab)
         self._switch_tab("Profile games")
 
         dl_shell = ctk.CTkFrame(self.download_pane, **theme.panel_style(strong=True))
@@ -3780,7 +3735,6 @@ class Panel(ctk.CTk):
             ("Custom games", self.custom_tab),
             ("Head-to-head", self.h2h_tab),
             ("Saved builds", self.saved_tab),
-            *(((recap.TAB_NAME, self.recap_tab),) if _RECAP_ON else ()),  # recap
         ):
             if tab_name == name:
                 frame.pack(fill="both", expand=True)
@@ -3813,7 +3767,6 @@ class Panel(ctk.CTk):
             "Profile games": getattr(self, "p_status", None),
             "Custom games": getattr(self, "c_status", None),
             "Head-to-head": getattr(self, "h_status", None),
-            recap.TAB_NAME: getattr(getattr(self, "recap", None), "status", None),  # recap
         }.get(getattr(self, "_active_tab", "Profile games"))
 
     def _show_profile_status(self) -> None:
@@ -3929,7 +3882,6 @@ class Panel(ctk.CTk):
             "Custom games": getattr(self, "custom_search_bar", None),
             "Head-to-head": getattr(self, "h2h_search_bar", None),
             "Saved builds": getattr(self, "saved_section_bar", None),
-            recap.TAB_NAME: getattr(getattr(self, "recap", None), "search_bar", None),  # recap
         }.get(getattr(self, "_active_tab", "Profile games"))
 
     def _ensure_notice_canvas_item(
@@ -4176,35 +4128,12 @@ class Panel(ctk.CTk):
         ``_header_nav_parent_configure``) rather than a wider first margin.
         """
 
-        if _RECAP_ON:  # recap
-            return self._spread_nav_geometry()
         return (
             ("Profile games", 6, 183),
             ("Custom games", 205, 393),
             ("Head-to-head", 415, 586),
             ("Saved builds", 608, 772),
         )
-
-    def _spread_nav_geometry(self) -> tuple[tuple[str, int, int], ...]:
-        """recap: each title hugs its art plus 8 px, the gaps share what is left
-        of the same 6-772 px span, so the canvas and its placement don't change."""
-
-        cached = getattr(self, "_spread_nav_cache", None)
-        if cached is not None:
-            return cached
-        slots = []
-        for name in _TAB_ORDER:
-            image = self._tab_active_images.get(name)
-            slots.append((name, (image.width() if image is not None else 120) + 8))
-        left, right = 6, 772
-        gap = (right - left - sum(width for _, width in slots)) / max(1, len(slots) - 1)
-        geometry = []
-        x = float(left)
-        for name, width in slots:
-            geometry.append((name, round(x), round(x + width)))
-            x += width + gap
-        self._spread_nav_cache = tuple(geometry)
-        return self._spread_nav_cache
 
     def _draw_header_navigation(self) -> None:
         """Composite transparent tab art and its rule over the live backdrop."""
@@ -4446,7 +4375,7 @@ class Panel(ctk.CTk):
                 return
 
     def _header_nav_step(self, delta: int) -> None:
-        tabs = _TAB_ORDER
+        tabs = ("Profile games", "Custom games", "Head-to-head", "Saved builds")
         index = (tabs.index(self._active_tab) + delta) % len(tabs)
         self._switch_tab(tabs[index])
 
@@ -5419,17 +5348,15 @@ class Panel(ctk.CTk):
         self._images[key] = image
         return image
 
-    def _nav_title_photo(
-        self, text: str, *, active: bool, size: int = 25
-    ) -> tk.PhotoImage | None:
-        """Render every tab from one bold mask of ``size`` px; vary colour only."""
+    def _nav_title_photo(self, text: str, *, active: bool) -> tk.PhotoImage | None:
+        """Render every tab from one 25 px bold mask; vary colour only."""
 
         state = "active" if active else "inactive"
-        key = f"__nav_title__/{state}/{size}/{text}"
+        key = f"__nav_title__/{state}/{text}"
         if key in self._texture_photos:
             return self._texture_photos[key]
         try:
-            source = _gold_text_raster(text, size)
+            source = _gold_text_raster(text, 25)
             if not active:
                 alpha = source.getchannel("A")
                 neutral = ImageEnhance.Color(source).enhance(0.08)
