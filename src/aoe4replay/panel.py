@@ -115,6 +115,7 @@ from . import (  # noqa: E402
     replaymods,
     replaysearch,
     service,
+    startup_notice,
     steamqr,
     uiguard,
 )
@@ -1330,6 +1331,7 @@ class Panel(ctk.CTk):
         ).start()
         # check for a newer app release in the background (Velopack auto-update)
         threading.Thread(target=self._check_for_updates, daemon=True).start()
+        self.after(1200, lambda: startup_notice.show(self))
         self._start_game_watch()  # lock Play/Delete while AoE4 is open (registry watch)
         # Minimizing the window drops an open roster tip. The handler sees every
         # child's <Unmap> too (the toplevel's tag is on all of them), so it acts
