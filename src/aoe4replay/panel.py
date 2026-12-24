@@ -345,7 +345,7 @@ INFO_GITHUB_URL = "https://github.com/EKYavsil/AoE4-Replay-Launcher"
 # rather than being spelled out at each gate.
 _COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head")
 # The header tabs, in order.
-_TAB_ORDER = ("Profile games", "Custom games", "Head-to-head", "Saved builds", GUESS_TAB)
+_TAB_ORDER = ("Profile games", "Custom games", "Head-to-head", GUESS_TAB, "Saved builds")
 # Five titles only fit the header at this size.
 _NAV_TITLE_SIZE = 21
 

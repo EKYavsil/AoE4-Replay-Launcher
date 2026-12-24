@@ -303,6 +303,6 @@ def test_the_header_holds_every_tab_in_order_without_overlap() -> None:
     })
     slots = panel.Panel._header_nav_geometry(host)
     assert [name for name, _, _ in slots] == list(panel._TAB_ORDER)
-    assert panel._TAB_ORDER[-1] == ui.TAB_NAME
+    assert panel._TAB_ORDER[-2:] == (ui.TAB_NAME, "Saved builds")
     assert (slots[0][1], slots[-1][2]) == (6, 772)
     assert all(a[2] < b[1] for a, b in zip(slots, slots[1:], strict=False))
