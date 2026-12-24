@@ -8,7 +8,8 @@ toggle is looked for in a picture of the game's own window, over every size it
 can have, and clicked only when it is there and on.
 
 Anything in doubt means no click at all: the game not in front, a key or mouse
-button held down, or a toggle that isn't recognised twice in a row.
+button held down, a mouse in use, or a toggle that isn't recognised twice in a
+row. Once the toggle was seen off, it is the viewer's: it isn't touched again.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ _MATCH_STARTED = "GAME -- Starting mission:"
 # What became of it.
 CLOSED = "closed"            # it was on; now it is off
 ALREADY_OFF = "already_off"
-STILL_ON = "still_on"        # clicked twice, still on
+STILL_ON = "still_on"        # recognised, but it could not be turned off
 NOT_FOUND = "not_found"      # never recognised: nothing was clicked
 STOPPED = "stopped"          # the replay ended first
 
@@ -108,6 +109,7 @@ class GameScreen:
 
     _HELD_KEYS = (0x01, 0x02, 0x04, 0x10, 0x11, 0x12)  # mouse buttons, Shift, Ctrl, Alt
     _QUERY_LIMITED = 0x1000
+    _DRIFT = 3  # px the pointer may be off before the viewer counts as moving it
 
     def __init__(self) -> None:
         # Private handles, so these prototypes stay out of the panel's own calls.
@@ -166,17 +168,34 @@ class GameScreen:
         """The viewer is holding a mouse button or a modifier key."""
         return any(self._user32.GetAsyncKeyState(key) < 0 for key in self._HELD_KEYS)
 
-    def click(self, x: int, y: int) -> None:
-        """Click there and put the pointer back where it was."""
-        before = wintypes.POINT()
-        self._user32.GetCursorPos(ctypes.byref(before))
+    def pointer(self) -> tuple[int, int]:
+        """Where the mouse pointer is on the screen."""
+        at = wintypes.POINT()
+        self._user32.GetCursorPos(ctypes.byref(at))
+        return at.x, at.y
+
+    def click(self, x: int, y: int) -> bool:
+        """Click there and put the pointer back where it was.
+
+        False, without a click, when the viewer moved the mouse meanwhile: the
+        click would have landed somewhere else.
+        """
+        before = self.pointer()
         self._user32.SetCursorPos(x, y)
         time.sleep(0.15)
-        self._user32.mouse_event(0x0002, 0, 0, 0, 0)
-        time.sleep(0.06)
-        self._user32.mouse_event(0x0004, 0, 0, 0, 0)
-        time.sleep(0.15)
-        self._user32.SetCursorPos(before.x, before.y)
+        now = self.pointer()
+        undisturbed = (
+            max(abs(now[0] - x), abs(now[1] - y)) <= self._DRIFT and not self.busy()
+        )
+        if undisturbed:
+            self._user32.mouse_event(0x0002, 0, 0, 0, 0)
+            time.sleep(0.06)
+            self._user32.mouse_event(0x0004, 0, 0, 0, 0)
+            time.sleep(0.15)
+            now = self.pointer()
+        # The viewer's own movement in the meantime is kept.
+        self._user32.SetCursorPos(before[0] + now[0] - x, before[1] + now[1] - y)
+        return undisturbed
 
 
 class FreeCameraCloser:
@@ -191,8 +210,9 @@ class FreeCameraCloser:
     LOG_POLL = 0.25
     LOOK_EVERY = 0.4
     LOOK_FOR = 60.0      # s after the match started
+    STILL_FOR = 0.3      # s the mouse has to rest before a click
     AFTER_CLICK = 0.6
-    MAX_CLICKS = 2
+    MAX_CLICKS = 5
 
     def __init__(
         self, log_path: Path, on_result: Callable[[str], None], screen: GameScreen | None = None
@@ -234,10 +254,21 @@ class FreeCameraCloser:
                 return True
         return False
 
+    def _mouse_rests(self) -> bool:
+        """The viewer isn't using the mouse; watched for a moment."""
+        start = self._screen.pointer()
+        for _ in range(6):
+            if self._screen.busy() or self._stop.wait(self.STILL_FOR / 6):
+                return False
+            if self._screen.pointer() != start:
+                return False
+        return not self._screen.busy()
+
     def _turn_off(self, templates: dict[bool, Image.Image]) -> str:
         screen = self._screen
         deadline = time.monotonic() + self.LOOK_FOR
         clicks = 0
+        recognised = False
         seen: bool | None = None  # the state the previous look found
         while time.monotonic() < deadline:
             if self._stop.wait(self.LOOK_EVERY):
@@ -253,17 +284,19 @@ class FreeCameraCloser:
             if toggle.on != seen:
                 seen = toggle.on  # believed only when the next look agrees
                 continue
+            recognised = True
             if not toggle.on:
                 return CLOSED if clicks else ALREADY_OFF
             if clicks == self.MAX_CLICKS:
                 return STILL_ON
-            if screen.busy() or screen.in_front() != window:
+            if not self._mouse_rests() or screen.in_front() != window:
                 continue
-            screen.click(left + toggle.x, top + toggle.y)
-            clicks += 1
             seen = None
+            if not screen.click(left + toggle.x, top + toggle.y):
+                continue
+            clicks += 1
             log.info("Free Camera toggle clicked at %d, %d (score %.1f)",
                      toggle.x, toggle.y, toggle.score)
             if self._stop.wait(self.AFTER_CLICK):
                 return STOPPED
-        return STILL_ON if clicks else NOT_FOUND
+        return STILL_ON if recognised else NOT_FOUND
