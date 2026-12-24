@@ -660,6 +660,8 @@ class IconEntry(ctk.CTkFrame):
 class ModeMenuButton(ctk.CTkButton):
     """Theme-matched game-mode selector that keeps its current value visible."""
 
+    menu_is_open = False  # at most one can be, whichever button it belongs to
+
     def __init__(
         self,
         master,
@@ -705,7 +707,11 @@ class ModeMenuButton(ctk.CTkButton):
         return f"  {self._button_labels.get(value, value)}   ▾"
 
     def _open_menu(self) -> None:
-        self._menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+        ModeMenuButton.menu_is_open = True
+        try:  # returns once the menu is gone; Windows runs its own loop until then
+            self._menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+        finally:
+            ModeMenuButton.menu_is_open = False
 
     def _select(self, value: str) -> None:
         self._value.set(value)
@@ -9953,6 +9959,12 @@ class Panel(ctk.CTk):
     def _on_close(self) -> None:
         """Close the window; during a replay the process stays until it is over."""
         if self._closed_hidden:
+            return
+        if ModeMenuButton.menu_is_open:
+            # The menu's loop does not end with the window: it would stay on screen,
+            # and the process with it. Close it first and leave from the main loop.
+            ctypes.windll.user32.EndMenu()
+            self.after(10, self._on_close)
             return
         if self._playing and launch.play_session.must_finish():
             self._close_hidden()
