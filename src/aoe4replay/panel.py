@@ -1277,6 +1277,7 @@ class Panel(ctk.CTk):
         # operation runs (see _notice_spin_tick). One item per notice surface,
         # created lazily next to that surface's text item.
         self._notice_spin_items: dict[int, int] = {}
+        self._notice_counter_items: dict[int, int] = {}  # see _draw_notice_counter
         self._notice_spin_job: str | None = None
         self._notice_spin_step = 0
         self._notice_fill = MUTED
@@ -3856,7 +3857,9 @@ class Panel(ctk.CTk):
             return  # the running replay keeps the line; see _operation_notice_active
         if text and self._game_open_notice:
             # Likewise the red "close the game" line: it is the only thing that
-            # says why Play does nothing, so a finished search must not erase it.
+            # says why Play does nothing, so a search must not erase it. What the
+            # search has to say is drawn under it.
+            self._write_game_open_notice()
             return
         if text:
             self._clear_inline_notifications()
@@ -3878,6 +3881,9 @@ class Panel(ctk.CTk):
             self._active_notification_channel = channel
         elif self._active_notification_channel == channel:
             self._active_notification_channel = None
+            if self._game_open_notice:  # nothing newer to say, and the game is still open
+                self._write_game_open_notice()
+                return
         self._sync_toolbar_notice()
 
     def _clear_inline_notifications(self) -> None:
@@ -3960,12 +3966,33 @@ class Panel(ctk.CTk):
             return
         _, canvas, item = cached
         right_pad = 52 if self._cancel_visible and surface is self._notice_surface() else 16
-        canvas.coords(
-            item,
-            max(1, canvas.winfo_width() - right_pad),
-            max(1, canvas.winfo_height() // 2),
-        )
+        right = max(1, canvas.winfo_width() - right_pad)
+        middle = max(1, canvas.winfo_height() // 2)
+        below = self._notice_counter_items.get(id(surface))
+        half = 0
+        if below is not None and canvas.itemcget(below, "text"):
+            _, top, _, bottom = canvas.bbox(below)
+            half = (bottom - top) // 2  # two lines, centred together
+            canvas.coords(below, right, middle + half)
+            canvas.tag_raise(below)
+        canvas.coords(item, right, middle - half)
         canvas.tag_raise(item)
+
+    def _draw_notice_counter(self, surface: ctk.CTkFrame, canvas: tk.Canvas) -> None:
+        """Under the red "close the game" line, what the visible tab's search says."""
+        counter = self._counter_label()
+        if counter is None or not str(counter.cget("text")):
+            return
+        below = self._notice_counter_items.get(id(surface))
+        if below is None:
+            below = canvas.create_text(
+                0, 0, anchor="e", justify="right", font=(theme.FONT_BODY, 12),
+                tags="toolbar_notice_counter",
+            )
+            self._notice_counter_items[id(surface)] = below
+        canvas.itemconfigure(
+            below, text=str(counter.cget("text")), fill=self._label_text_color(counter)
+        )
 
     @staticmethod
     def _label_text_color(label: ctk.CTkLabel) -> str:
@@ -3973,13 +4000,15 @@ class Panel(ctk.CTk):
         return label._apply_appearance_mode(color)
 
     def _render_toolbar_notice(self) -> None:
-        """Draw exactly one right-aligned string with no child background."""
+        """Draw the right-aligned notice text with no child background."""
 
         for key, (_, canvas, item) in self._notice_canvas_items.items():
             canvas.itemconfigure(item, text="")
             spin = self._notice_spin_items.get(key)
-            if spin is not None:
-                canvas.itemconfigure(spin, text="")
+            below = self._notice_counter_items.get(key)
+            for extra in (spin, below):
+                if extra is not None:
+                    canvas.itemconfigure(extra, text="")
         surface = self._notice_surface()
         if surface is None:
             return
@@ -4002,6 +4031,8 @@ class Panel(ctk.CTk):
             text = ""
         self._notice_fill = self._label_text_color(label)
         canvas.itemconfigure(item, text=text, fill=self._notice_fill)
+        if channel and text == self._GAME_OPEN_NOTICE:
+            self._draw_notice_counter(surface, canvas)
         self._layout_notice_canvas_item(surface)
         self._draw_notice_spin()
 
@@ -9197,7 +9228,7 @@ class Panel(ctk.CTk):
                 state="disabled" if self._replay_actions_locked() else "normal"
             )
 
-    _GAME_OPEN_NOTICE = "! Age of Empires IV is open — close it to play a replay"
+    _GAME_OPEN_NOTICE = "! Close AoE IV to play"  # short: it shares the bar with the filters
 
     def _sync_game_open_notice(self) -> None:
         """Say, in red, why Play is locked while the game is open.
@@ -9214,9 +9245,12 @@ class Panel(ctk.CTk):
             return
         self._game_open_notice = show
         if show:
-            self.notify.configure(text=self._GAME_OPEN_NOTICE, text_color=LOSS)
+            self._write_game_open_notice()
         elif str(self.notify.cget("text")) == self._GAME_OPEN_NOTICE:
             self.notify.configure(text="")
+
+    def _write_game_open_notice(self) -> None:
+        self.notify.configure(text=self._GAME_OPEN_NOTICE, text_color=LOSS)
 
     def _set_playing(self, playing: bool) -> None:
         """Keep replay action hitboxes and their visual state in sync."""
