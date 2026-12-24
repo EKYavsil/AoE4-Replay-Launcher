@@ -343,7 +343,7 @@ INFO_GITHUB_URL = "https://github.com/EKYavsil/AoE4-Replay-Launcher"
 # own in the toolbar's counter slot (see Panel._counter_label). Every stage of
 # the notification path has to agree on the list, which is why it lives here
 # rather than being spelled out at each gate.
-_COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head", GUESS_TAB)
+_COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head")
 # The header tabs, in order.
 _TAB_ORDER = ("Profile games", "Custom games", "Head-to-head", "Saved builds", GUESS_TAB)
 # Five titles only fit the header at this size.
@@ -2449,7 +2449,8 @@ class Panel(ctk.CTk):
                 self._main_canvas_window, state="normal"
             )
             self.reference_canvas.itemconfigure(
-                self._download_canvas_window, state="normal"
+                self._download_canvas_window,
+                state="normal" if self._replay_list_shown() else "hidden",
             )
         self._drop_resize_snapshot()
         self._end_window_transition()
@@ -2599,7 +2600,7 @@ class Panel(ctk.CTk):
         profile_width = sizes["profile_control"]
         action_width = sizes["profile_action"]
         if initial_layout or previous_signature[2] != profile_control_width:
-            for box in (self.p_entry, self.c_entry, self.dl_search, self.guess.entry):
+            for box in (self.p_entry, self.c_entry, self.dl_search):
                 box.configure(width=profile_width)
         if initial_layout or previous_signature[3] != h2h_entry_width:
             self.entry1.configure(width=sizes["h2h_entry"])
@@ -2634,7 +2635,7 @@ class Panel(ctk.CTk):
             self.notification_count_slot.configure(width=200 if compact else 240)
             for counter in (
                 self.p_status, getattr(self, "c_status", None),
-                getattr(self, "h_status", None), getattr(self, "g_status", None),
+                getattr(self, "h_status", None),
             ):
                 if counter is not None:
                     counter.configure(
@@ -2775,7 +2776,7 @@ class Panel(ctk.CTk):
         self._responsive_headers: list[tuple[ctk.CTkLabel, int, int]] = []
         self._responsive_cells: list[tuple[ctk.CTkLabel, int, int]] = []
         self._reference_skin_items: dict[str, int] = {}
-        self._reference_layout_signature: tuple[int, int, int] | None = None
+        self._reference_layout_signature: tuple[int, int, int, bool] | None = None
         self.font_normal = theme.font(17)
         self.font_bold = theme.font(17)
         self.font_head = theme.font(21, weight="bold", family=theme.FONT_DISPLAY)
@@ -3100,7 +3101,6 @@ class Panel(ctk.CTk):
         self._build_h2h_tab(self.h2h_tab)
         self._build_saved_tab(self.saved_tab)
         self.guess = GuessTab(self, self.guess_tab)
-        self.g_status = self.guess.status
         self._switch_tab("Profile games")
 
         dl_shell = ctk.CTkFrame(self.download_pane, **theme.panel_style(strong=True))
@@ -3341,9 +3341,15 @@ class Panel(ctk.CTk):
         if ghost is not None:
             ghost.place_forget()
 
+    def _replay_list_shown(self) -> bool:
+        """The guessing game uses the whole window; every other tab has the list."""
+        return getattr(self, "_active_tab", "") != GUESS_TAB
+
     def _over_split_grip(self, x: int, y: int) -> bool:
         """Return whether canvas-local coordinates touch the compact grip."""
 
+        if not self._replay_list_shown():
+            return False
         center = self.reference_canvas.winfo_width() // 2
         return abs(x - center) <= 16 and abs(y - self._grip_target_y) <= 11
 
@@ -3440,14 +3446,15 @@ class Panel(ctk.CTk):
         )
         self._grip_target_y = split_y
         self._split_last_height = height
-        signature = (width, height, split_y)
+        listed = self._replay_list_shown()
+        signature = (width, height, split_y, listed)
         if signature == self._reference_layout_signature:
             return
         self._reference_layout_signature = signature
         main_top = 5
         # Reserve a real uncovered band for all three grip strokes.  Previously
         # the download panel began at +3 and painted over the bottom stroke.
-        main_bottom = split_y - 10
+        main_bottom = split_y - 10 if listed else height - 19
         download_top = split_y + 10
         download_bottom = height - 19
         panel_width = max(1, width - 10)
@@ -3463,7 +3470,15 @@ class Panel(ctk.CTk):
             width=panel_width,
             height=max(150, download_bottom - download_top),
         )
+        if not self._resize_snapshot_active:  # else once the snapshot is lifted
+            canvas.itemconfigure(
+                self._download_canvas_window, state="normal" if listed else "hidden"
+            )
         self._draw_reference_canvas(width, height, split_y)
+        for name in ("split_left", "split_right", "grip_top", "grip_middle", "grip_bottom"):
+            canvas.itemconfigure(
+                self._reference_skin_items[name], state="normal" if listed else "hidden"
+            )
 
     def _draw_reference_canvas(self, width: int, height: int, split_y: int) -> None:
         """Resize the persistent ornamental shell behind the child windows."""
@@ -3754,6 +3769,7 @@ class Panel(ctk.CTk):
                 frame.pack(fill="both", expand=True)
             else:
                 frame.pack_forget()
+        self._layout_reference_canvas()  # one tab takes the replay list's room
         self._draw_header_navigation()
         self._place_notification_bar()
         self._schedule_stable_snapshot(260)
@@ -3781,7 +3797,6 @@ class Panel(ctk.CTk):
             "Profile games": getattr(self, "p_status", None),
             "Custom games": getattr(self, "c_status", None),
             "Head-to-head": getattr(self, "h_status", None),
-            GUESS_TAB: getattr(self, "g_status", None),
         }.get(getattr(self, "_active_tab", "Profile games"))
 
     def _show_profile_status(self) -> None:
@@ -3799,7 +3814,7 @@ class Panel(ctk.CTk):
                 before=self.notification_cancel_slot,
             )
         active = self._counter_label()
-        for name in ("p_status", "c_status", "h_status", "g_status"):
+        for name in ("p_status", "c_status", "h_status"):
             label = getattr(self, name, None)
             if label is None or label is active:
                 continue
@@ -3997,11 +4012,16 @@ class Panel(ctk.CTk):
         else:
             label = self.status
             text = ""
+        guessing = getattr(self, "_active_tab", "") == GUESS_TAB
+        if guessing and text == "Ready.":
+            text = ""  # the score belongs there
         self._notice_fill = self._label_text_color(label)
         canvas.itemconfigure(item, text=text, fill=self._notice_fill)
         if channel and text == self._GAME_OPEN_NOTICE:
             self._draw_notice_counter(surface, canvas)
         self._layout_notice_canvas_item(surface)
+        if guessing:
+            self.guess.board.notice_shown(canvas.bbox(item)[0] if text else None)
         self._draw_notice_spin()
 
     # ---- "still working" marker -----------------------------------------
@@ -4085,7 +4105,9 @@ class Panel(ctk.CTk):
         canvas.tag_raise(spin)
 
     def _place_cancel_button(self) -> None:
-        y = 162 if getattr(self, "_active_tab", "Profile games") != "Saved builds" else 146
+        y = {"Saved builds": 146, GUESS_TAB: 141}.get(
+            getattr(self, "_active_tab", "Profile games"), 162
+        )
         self._cancel_button.place(relx=1.0, x=-54, y=y, anchor="ne")
         self._cancel_button.lift()
 
@@ -5352,6 +5374,15 @@ class Panel(ctk.CTk):
         except (OSError, ValueError, tk.TclError):
             return None
         self._canvas_disabled_photos[key] = photo
+        return photo
+
+    def _gold_text_image_canvas(self, text: str, font_size: int) -> tk.PhotoImage:
+        """The same artwork for drawing on a Canvas."""
+        key = (f"__gold_text__/{font_size}/{text}", None, False)
+        photo = self._canvas_photos.get(key)
+        if photo is None:
+            photo = ImageTk.PhotoImage(_gold_text_raster(text, font_size), master=self)
+            self._canvas_photos[key] = photo
         return photo
 
     def _gold_text_image(

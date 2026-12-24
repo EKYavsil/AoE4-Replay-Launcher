@@ -128,9 +128,37 @@ def test_a_whole_game(tab: ui.GuessTab) -> None:
     assert tab.record.games == 1
     assert tab.record.best == tab.game.score == 5000 + 5000 + 2000
     assert tab.record.seen == [1, 2, 3]
-    assert tab.panel.said == ["Game over"]
+    assert tab.panel.said == []
     assert [camera.used for camera in Camera.made] == [True] * 3
     assert not any(camera.running for camera in Camera.made)
+
+
+def test_only_beating_an_earlier_game_is_a_new_best(tab: ui.GuessTab) -> None:
+    for text, better in (("1100", False), ("1000", True), ("1200", False)):
+        tab.new_game()
+        for _ in range(game.MATCHES):
+            play_and_guess(tab, text)
+        assert tab.new_best is better
+
+
+def test_a_perfect_game_needs_every_point(tab: ui.GuessTab) -> None:
+    for last, perfect in (("1026", False), ("1025", True)):
+        tab.new_game()
+        for text in ("1000", "975", last):
+            assert not tab.game.perfect
+            play_and_guess(tab, text)
+        assert tab.game.perfect is perfect
+
+
+def test_a_guess_can_be_locked_in_once_the_match_was_watched(tab: ui.GuessTab) -> None:
+    assert (tab.guessing, tab.can_guess) == (False, False)
+    tab.new_game()
+    assert (tab.guessing, tab.can_guess) == (True, False)
+    tab.watch(tab.game.current)
+    assert tab.can_guess
+    tab.entry.text = "1000"
+    tab.guess()
+    assert (tab.guessing, tab.can_guess) == (True, False)
 
 
 def test_the_replays_are_deleted_when_the_game_ends(tab: ui.GuessTab) -> None:
@@ -252,13 +280,6 @@ def test_a_service_error_is_shown(tab: ui.GuessTab) -> None:
     tab.new_game()
     assert tab.game.current.state == game.FAILED
     assert tab.panel.said == ["failed: no network"]
-
-
-def test_the_columns_fill_the_row_without_overlapping() -> None:
-    for width in (900, 1100, 1600, 3700):
-        bounds = ui.column_bounds(width)
-        assert all(a[1] == pytest.approx(b[0]) for a, b in zip(bounds, bounds[1:], strict=False))
-        assert bounds[-1][1] == pytest.approx(width - 14)
 
 
 def test_the_header_holds_every_tab_in_order_without_overlap() -> None:

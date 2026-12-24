@@ -82,3 +82,27 @@ def test_a_damaged_file_counts_as_none(tmp_path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     record = game.Record(path)
     assert (record.games, record.best, record.seen) == (0, 0, [])
+
+
+@pytest.mark.parametrize(("rating", "level"), [
+    (None, None), (-5, None), (0, "bronze_1"), (399, "bronze_1"), (400, "bronze_2"),
+    (499, "bronze_3"), (500, "silver_1"), (650, "silver_3"), (700, "gold_1"), (999, "gold_3"),
+    (1000, "platinum_1"), (1149, "platinum_2"), (1200, "diamond_1"), (1399, "diamond_3"),
+    (1400, "conqueror_1"), (1600, "conqueror_3"), (2400, "conqueror_3"),
+])
+def test_the_league_of_a_rating(rating: int | None, level: str | None) -> None:
+    assert game.rank_level(rating) == level
+
+
+@pytest.mark.parametrize(("score", "rank"), [
+    (0, "bronze_1"), (2499, "bronze_3"), (2500, "silver_1"), (5000, "gold_1"),
+    (7500, "platinum_1"), (10_000, "diamond_1"), (12_499, "diamond_3"), (12_500, "conqueror_1"),
+    (14_166, "conqueror_2"), (14_167, "conqueror_3"), (15_000, "conqueror_3"),
+])
+def test_the_rank_a_score_earns(score: int, rank: str) -> None:
+    assert game.score_rank(score) == rank
+
+
+def test_every_rank_can_be_earned_in_order() -> None:
+    earned = [game.score_rank(score) for score in range(0, 15_001, 10)]
+    assert list(dict.fromkeys(earned)) == [name for _, name in reversed(game._RANKS)]

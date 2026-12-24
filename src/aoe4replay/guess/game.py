@@ -35,6 +35,31 @@ def points(guess: int, mmr: int) -> int:
     return max(0, MAX_POINTS - _COST_PER_MMR * distance)
 
 
+# The rating each league and division starts at, as aoe4world places players.
+_RANKS = (
+    (1600, "conqueror_3"), (1500, "conqueror_2"), (1400, "conqueror_1"),
+    (1350, "diamond_3"), (1300, "diamond_2"), (1200, "diamond_1"),
+    (1150, "platinum_3"), (1100, "platinum_2"), (1000, "platinum_1"),
+    (900, "gold_3"), (800, "gold_2"), (700, "gold_1"),
+    (650, "silver_3"), (600, "silver_2"), (500, "silver_1"),
+    (450, "bronze_3"), (400, "bronze_2"), (0, "bronze_1"),
+)
+
+
+def rank_level(rating: int | None) -> str | None:
+    """The league a ladder rating belongs to, such as ``gold_2``."""
+    if rating is None:
+        return None
+    return next((name for start, name in _RANKS if rating >= start), None)
+
+
+def score_rank(score: int) -> str:
+    """The league a finished game earns: all of them share the points evenly."""
+    ranks = [name for _, name in reversed(_RANKS)]
+    step = score * len(ranks) // (MATCHES * MAX_POINTS)
+    return ranks[min(max(step, 0), len(ranks) - 1)]
+
+
 def parse_guess(text: str) -> int | None:
     """The MMR typed by the user, or None when it isn't one."""
     text = text.strip()
@@ -82,6 +107,11 @@ class Game:
     @property
     def score(self) -> int:
         return sum(r.points for r in self.rounds)
+
+    @property
+    def perfect(self) -> bool:
+        """Every match was worth all of its points."""
+        return self.score == MATCHES * MAX_POINTS
 
 
 class Record:
