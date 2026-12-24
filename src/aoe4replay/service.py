@@ -39,7 +39,7 @@ from . import (
     resticrepo,
 )
 from .applog import CONSOLE
-from .config import Config
+from .config import Config, files_set_aside
 from .contentindex import ContentIndex
 from .depot import (  # noqa: F401 - re-exported for the panel to catch
     DownloadCancelled,
@@ -169,6 +169,7 @@ def factory_reset(cfg: Config) -> None:
     for file in (
         root / ".restic-password",   # regenerated for the fresh store
         root / "config.local.toml",  # drops the cached Steam username -> signed out
+        *files_set_aside(root),  # and any older one that could not be read
     ):
         try:
             file.unlink(missing_ok=True)

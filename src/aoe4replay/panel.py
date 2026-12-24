@@ -10262,6 +10262,43 @@ def _release_single_instance() -> None:
     _single_instance_handle = None
 
 
+def load_config(path: Path | None = None) -> Config | None:
+    """The configuration, or None to leave. A file that cannot be read is the user's to
+    decide on: it may name another drive for the build store, so the defaults are not
+    taken without asking. One given by ``path`` has to be right."""
+    try:
+        return config.load(path)
+    except config.ConfigError as exc:
+        if path is not None:
+            raise
+        problem = exc
+    answer = ctypes.windll.user32.MessageBoxW(
+        0,
+        f"Your settings file can't be read:\n\n{problem.path}\n{problem.reason}\n\n"
+        "Yes: start with the default settings. You may have to sign in to Steam again. "
+        "The file is kept under another name.\n\n"
+        "No: close, so you can correct the file.",
+        "AoE4 Replay Launcher",
+        0x04 | 0x30,  # Yes / No, warning icon
+    )
+    if answer != 6:  # Yes
+        _log.info("Closing: the settings file is left for the user to correct")
+        return None
+    try:
+        config.set_aside(problem.path)
+    except OSError as exc:
+        _log.error("Could not set the settings file aside", exc_info=True)
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"The file could not be renamed:\n\n{exc.strerror or exc}\n\n"
+            "Close the program that uses it and try again.",
+            "AoE4 Replay Launcher",
+            0x10,
+        )
+        return None
+    return load_config()
+
+
 def run(cfg: Config) -> None:
     if sys.version_info < (3, 12):
         import ctypes

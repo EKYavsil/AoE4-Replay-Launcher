@@ -8,12 +8,15 @@ gets committed. Relative paths are resolved against the project root.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
 import sys
+import time
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from . import applog
@@ -36,6 +39,16 @@ _DEFAULTS: dict[str, dict[str, str]] = {
 }
 
 _CONFIG_FILENAMES = ("config.local.toml", "config.toml")
+_BROKEN_SUFFIX = ".broken-"  # added to the name of a file that could not be read
+
+
+class ConfigError(ValueError):
+    """The config file is there but cannot be used."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(f"{path.name}: {reason}")
+        self.path = path
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -391,6 +404,64 @@ def _deep_merge(base: dict, overlay: dict) -> dict:
     return out
 
 
+def _parse(path: Path) -> dict:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))  # some editors add a BOM
+    except UnicodeDecodeError as exc:
+        raise ConfigError(path, "it is not saved as UTF-8 text") from exc
+    except tomllib.TOMLDecodeError as exc:
+        reason = str(exc)
+        if "Unescaped" in reason or "hex value" in reason:
+            reason += '. Write folders with "/" instead of "\\"'
+        raise ConfigError(path, reason) from exc
+    except OSError as exc:
+        raise ConfigError(path, exc.strerror or str(exc)) from exc
+    for section, defaults in _DEFAULTS.items():
+        values = data.get(section, {})
+        if not isinstance(values, dict):
+            raise ConfigError(path, f"[{section}] has to be a section")
+        for key in defaults:
+            value = values.get(key, "")
+            if not isinstance(value, str) and (section == "paths" or not isinstance(value, int)):
+                raise ConfigError(path, f"{key} has to be text in quotes")
+    return data
+
+
+def set_aside(path: Path) -> Path:
+    """Rename a config file that cannot be read, so that the defaults apply."""
+    kept = path.with_name(f"{path.name}{_BROKEN_SUFFIX}{datetime.now():%Y%m%d%H%M%S}")
+    path.rename(kept)
+    log.warning("Set the unreadable %s aside as %s", path.name, kept.name)
+    return kept
+
+
+def files_set_aside(root: Path) -> list[Path]:
+    return [path for name in _CONFIG_FILENAMES for path in root.glob(f"{name}{_BROKEN_SUFFIX}*")]
+
+
+def _write(path: Path, text: str) -> None:
+    """Replace the file in one step: cut short, the previous one is still whole."""
+    partial = path.with_name(path.name + ".part")
+    try:
+        with partial.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for wait in (0.02, 0.05, 0.1, 0.2, None):
+            try:
+                os.replace(partial, path)
+                return
+            except PermissionError:  # a virus scanner holds a new file for a moment
+                if wait is None:
+                    raise
+                time.sleep(wait)
+    except OSError:
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
+        # A program that has the file open can forbid replacing but not writing it.
+        path.write_text(text, encoding="utf-8")
+
+
 def _read_config_file(root: Path, explicit: Path | None) -> dict:
     # An explicitly supplied --config must exist (and parse) — a typo'd path must
     # fail loudly, not silently fall back to defaults / project-local discovery.
@@ -399,12 +470,11 @@ def _read_config_file(root: Path, explicit: Path | None) -> dict:
     candidates = [explicit] if explicit else [root / name for name in _CONFIG_FILENAMES]
     for path in candidates:
         if path and path.is_file():
-            with path.open("rb") as fh:
-                try:
-                    data = tomllib.load(fh)
-                except tomllib.TOMLDecodeError:
-                    log.error("Config file %s is not valid TOML", path.name, exc_info=True)
-                    raise
+            try:
+                data = _parse(path)
+            except ConfigError:
+                log.error("Config file %s cannot be used", path.name, exc_info=True)
+                raise
             log.debug("Config read from %s", path.name)
             return data
     log.debug("No config file; using the defaults")
@@ -425,14 +495,14 @@ def set_steam_username(root: Path, username: str) -> None:
             text = example.read_text(encoding="utf-8")
         else:
             text = '[steam]\nusername = ""\n'
-    line = f'username = "{username}"'
+    line = f"username = {json.dumps(username, ensure_ascii=False)}"
     if re.search(r"(?m)^\s*username\s*=.*$", text):
-        text = re.sub(r"(?m)^\s*username\s*=.*$", line, text, count=1)
+        text = re.sub(r"(?m)^\s*username\s*=.*$", lambda _match: line, text, count=1)
     elif "[steam]" in text:
         text = text.replace("[steam]", f"[steam]\n{line}", 1)
     else:
         text = text.rstrip() + f"\n\n[steam]\n{line}\n"
-    path.write_text(text, encoding="utf-8")
+    _write(path, text)
     applog.add_secret(username)
     log.info("Saved Steam account %s", "set" if username else "cleared")
 
@@ -458,7 +528,7 @@ def set_path_overrides(root: Path, overrides: dict[str, str]) -> None:
             text = text.replace("[paths]", f"[paths]\n{line}", 1)
         else:
             text = f"[paths]\n{line}\n{text}"
-    path.write_text(text, encoding="utf-8")
+    _write(path, text)
     log.info("Saved path setting(s): %s", ", ".join(f"{k}={v}" for k, v in overrides.items()))
 
 

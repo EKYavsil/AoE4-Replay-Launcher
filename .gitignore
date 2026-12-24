@@ -7,8 +7,8 @@
 *.exe
 
 # --- local, machine-specific config (may contain your Steam username) ---
-config.local.toml
-config.toml
+config.local.toml*
+config.toml*
 # local, machine-specific dev launcher script
 run-panel.bat
 

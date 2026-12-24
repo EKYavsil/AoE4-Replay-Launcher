@@ -49,14 +49,15 @@ def main() -> None:
     applog.start("panel")
     log = logging.getLogger("aoe4replay.launcher_main")
 
-    from aoe4replay import config, panel
+    from aoe4replay import panel
 
     try:
-        cfg = config.load()
+        cfg = panel.load_config()
     except Exception:
         log.critical("Could not load the configuration", exc_info=True)
         raise
-    panel.run(cfg)
+    if cfg is not None:
+        panel.run(cfg)
 
 
 if __name__ == "__main__":

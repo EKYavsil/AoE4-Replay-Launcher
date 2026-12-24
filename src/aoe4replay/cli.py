@@ -249,10 +249,12 @@ def panel(config_path: ConfigOpt = None) -> None:
     # launch (pythonw, no stdout) only writes panel.log.
     applog.start("panel", console=sys.stdout is not None)
     try:
-        cfg = _load(config_path)
+        cfg = panel_module.load_config(config_path)
     except Exception:
         log.critical("Could not load the configuration", exc_info=True)
         raise
+    if cfg is None:
+        return
     # Which data the panel uses.
     log.info("Data root: %s  |  store: %s", cfg.project_root, cfg.repo, extra=applog.CONSOLE)
     panel_module.run(cfg)
