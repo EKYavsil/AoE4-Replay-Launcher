@@ -430,7 +430,7 @@ class GuessTab:
         self, canvas: tk.Canvas, match: picker.Match, left: float, right: float, top: float
     ) -> None:
         """Who was behind Target and Player, shown once the guess is in."""
-        from ..panel import _fmt_duration
+        from ..panel import CIV_FLAG_SIZE, _fmt_duration
 
         panel = self.panel
         half = (right - left) / 2
@@ -439,7 +439,7 @@ class GuessTab:
             flag = panel._canvas_civ_photo(side.civilization)
             if flag is not None:
                 canvas.create_image(x, top + 25, anchor="w", image=flag, tags="list_dynamic")
-            x += 46
+            x += CIV_FLAG_SIZE[0] + 8
             name, room = side.name, left + (index + 1) * half - x - 12
             font = panel._canvas_player_font(name)
             while len(name) > 1 and panel._canvas_text_width(name, font) > room:

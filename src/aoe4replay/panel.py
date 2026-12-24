@@ -450,11 +450,10 @@ CIV_IMAGES = {
     "ZXL": "Zhu_Xis_Legacy_AoE4.png",
 }
 
-# Per-civ render scale (keyed by the CIV_IMAGES code). The Vikings banner's near-black
-# field reads smaller than the bright flags next to it; nudge it up so it matches.
-CIV_IMAGE_SCALE = {
-    "VIK": 1.10,
-}
+# Every civ flag is drawn at this size, which keeps the shape of its frame. A civ
+# without a flag shows its code in a box of the same size.
+CIV_FLAG_SIZE = (42, 26)
+CIV_FLAG_SLOT = 48  # the room a flag gets in a matchup
 
 LEAGUE_IMAGES = {
     "bronze": "bronze",
@@ -5710,16 +5709,11 @@ class Panel(ctk.CTk):
         for child in self._surface_children(frame):
             child.destroy()
 
-    def _civ_image(
-        self, civ: str | None, size: tuple[int, int] = (38, 28)
-    ) -> ctk.CTkImage | None:
+    def _civ_image(self, civ: str | None) -> ctk.CTkImage | None:
         filename = CIV_IMAGES.get(civ or "")
         if not filename:
             return None
-        scale = CIV_IMAGE_SCALE.get(civ or "", 1.0)
-        if scale != 1.0:
-            size = (round(size[0] * scale), round(size[1] * scale))
-        return self._asset_image(f"flags/{filename}", size)
+        return self._asset_image(f"flags/{filename}", CIV_FLAG_SIZE)
 
     def _league_image(self, rank: str) -> ctk.CTkImage | None:
         try:
@@ -6379,13 +6373,13 @@ class Panel(ctk.CTk):
         ) -> None:
             color = GREEN if won else LOSS if result_known else TEXT
             display_name = name
-            civ_image = self._civ_image(civ, (38, 28))
+            civ_image = self._civ_image(civ)
             ctk.CTkLabel(
                 mf,
                 text="" if civ_image else (civ or "?"),
                 image=civ_image,
-                width=38,
-                height=28,
+                width=CIV_FLAG_SIZE[0],
+                height=CIV_FLAG_SIZE[1],
                 text_color=MUTED,
                 font=self.font_normal,
                 fg_color="transparent",
@@ -6527,14 +6521,14 @@ class Panel(ctk.CTk):
             line = ctk.CTkFrame(tip, fg_color="transparent")
             line.pack(fill="x", padx=12, pady=3)
             flag = self._civ_image(player.get("civ"))
-            # The same empty 38x28 frame the rows use, so a flag and an abbreviation
-            # occupy an identical box and every line in the roster aligns.
+            # A flag and an abbreviation occupy an identical box, so every line in
+            # the roster aligns. A flag brings its own frame.
             badge = ctk.CTkFrame(
                 line,
-                width=38,
-                height=28,
+                width=CIV_FLAG_SIZE[0],
+                height=CIV_FLAG_SIZE[1],
                 fg_color="transparent",
-                border_width=1,
+                border_width=0 if flag else 1,
                 border_color=GOLD_DARK,
                 corner_radius=0,
             )
@@ -6730,9 +6724,7 @@ class Panel(ctk.CTk):
         filename = CIV_IMAGES.get(civ or "")
         if not filename:
             return None
-        scale = CIV_IMAGE_SCALE.get(civ or "", 1.0)
-        size = (round(38 * scale), round(28 * scale))
-        return self._canvas_photo(f"flags/{filename}", size)
+        return self._canvas_photo(f"flags/{filename}", CIV_FLAG_SIZE)
 
     def _canvas_country_photo(self, country: str) -> tk.PhotoImage | None:
         code = country.strip().lower()
@@ -6850,10 +6842,10 @@ class Panel(ctk.CTk):
 
         def civ_piece(photo, key: str):
             if photo is not None or not mark_unknown:
-                return ("image", photo, 44)
+                return ("image", photo, CIV_FLAG_SLOT)
             # No icon exists for this civ, so print the three letters instead —
             # the same ones the hover's roster lines fall back to.
-            return ("civ_mark", str(summary.get(key) or customgames.UNKNOWN), 44)
+            return ("civ_mark", str(summary.get(key) or customgames.UNKNOWN), CIV_FLAG_SLOT)
 
         civ1_piece = civ_piece(civ1, "civ1")
         civ2_piece = civ_piece(civ2, "civ2")
@@ -6865,7 +6857,7 @@ class Panel(ctk.CTk):
         if stable_table:
             # Result now has its own centred column. Keep only the symmetric
             # player cells here so names and flags never move between outcomes.
-            fixed_width = 44 * 3
+            fixed_width = 44 + 2 * CIV_FLAG_SLOT
             remaining = max(1.0, available - fixed_width)
             name_slot = round(min(130.0, remaining / 2))
             pieces = [
@@ -6959,12 +6951,12 @@ class Panel(ctk.CTk):
                         on_leave=self._hide_roster_tip,
                     )
             elif kind == "civ_mark":
-                # An empty frame the exact size of a civ flag (38x28) with the
+                # An empty frame the exact size of a civ flag with the
                 # abbreviation inside it, so the slot lines up with the real flags
                 # in the rows above and below instead of floating in a gap. Colour
                 # and font are the roster hover's own fallback, which already reads
                 # well, rather than the heavier "vs" lettering.
-                box_width, box_height = 38, 28
+                box_width, box_height = CIV_FLAG_SIZE
                 box_left = x + (piece_width - box_width) / 2
                 canvas.create_rectangle(
                     box_left,
