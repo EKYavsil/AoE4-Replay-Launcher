@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -1273,8 +1274,8 @@ def heal_wrapper_paths(cfg: Config) -> None:
 
 _DISABLED_MODS_DIR = ".aoe4-disabled-mods"
 _BACKUP_PREFIX = "mods_"
-# Suffix of the folder kept when the game's recreated mods tree can't be merged
-# back. Named here because the startup sweep has to find these again.
+# Suffix of the folder in which earlier versions kept a recreated mods tree they
+# could not merge back. The startup sweep looks for these.
 _CONFLICT_SUFFIX = ".replay-conflict-"
 
 
@@ -1335,6 +1336,156 @@ def _disabled_mods_root(cfg: Config) -> Path:
     return cfg.mods_dir.parent / _DISABLED_MODS_DIR
 
 
+class ModsInUse(RuntimeError):
+    """The mods could not be moved aside; they are all still in place."""
+
+
+# A virus scanner or a sync program holds a file for a moment only.
+_LOCK_PATIENCE = 3.0
+_LOCK_RETRY = 0.2
+# In a backup while its files are moved one by one, either way. If it is still there
+# later, that was cut short, and all the backup holds belongs back.
+_UNFINISHED = "move-unfinished"
+_PARTIAL_SUFFIX = ".replay-part"  # a copy being written; never a whole mod
+
+
+def _mark_unfinished(backup: Path, unfinished: bool) -> None:
+    with contextlib.suppress(OSError):
+        if unfinished:
+            (backup / _UNFINISHED).touch()
+        else:
+            (backup / _UNFINISHED).unlink(missing_ok=True)
+
+
+def _copy_whole(source: Path, target: Path) -> None:
+    """Copy a file so that ``target`` is never a half-written one."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + _PARTIAL_SUFFIX)
+    try:
+        shutil.copy2(source, partial)
+        os.replace(partial, target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
+        raise
+
+
+def _drop_partial_copies(root: Path) -> None:
+    for partial in root.rglob(f"*{_PARTIAL_SUFFIX}"):
+        with contextlib.suppress(OSError):
+            partial.unlink()
+
+
+def _files_in(root: Path) -> list[Path]:
+    """Every file below ``root``. Raises when a folder cannot be read: ``rglob`` skips
+    it silently, and what it holds would pass for not being there."""
+    found: list[Path] = []
+    folders = [root]
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir():
+                    folders.append(Path(entry.path))
+                elif entry.name != _UNFINISHED:
+                    found.append(Path(entry.path).relative_to(root))
+    return sorted(found)
+
+
+def _remove_empty_folders(root: Path) -> None:
+    for folder in sorted((p for p in root.rglob("*") if p.is_dir()), reverse=True):
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+    with contextlib.suppress(OSError):
+        root.rmdir()
+
+
+def _move_files(source: Path, target: Path) -> None:
+    """Move every file of ``source``. Stops at one in use; calling again goes on."""
+    target.mkdir(parents=True, exist_ok=True)
+    _mark_unfinished(target, True)
+    for rel in _files_in(source):
+        (target / rel).parent.mkdir(parents=True, exist_ok=True)
+        os.rename(source / rel, target / rel)
+    _mark_unfinished(target, False)
+    _remove_empty_folders(source)
+
+
+def _move_aside(source: Path, target: Path) -> None:
+    """Move a folder whole or not at all. Never by copying: that ends half done when
+    a file is in use."""
+    give_up = time.monotonic() + _LOCK_PATIENCE
+    while True:
+        try:
+            os.rename(source, target)
+            return
+        except OSError as exc:
+            log.info("The folder %s could not be renamed (%s); moving its files",
+                     source.name, exc)
+        # A folder open in Explorer or a terminal blocks that, but not its files.
+        try:
+            _move_files(source, target)
+            return
+        except OSError:
+            if time.monotonic() >= give_up:
+                if target.exists():
+                    _put_back(target, source, clear=False)
+                raise
+        time.sleep(_LOCK_RETRY)
+
+
+def _put_back_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        target.chmod(stat.S_IWRITE)  # a read-only file cannot be replaced
+    try:
+        os.replace(source, target)
+    except OSError:
+        if _same_contents(source, target):
+            source.unlink(missing_ok=True)
+            return
+        _copy_whole(source, target)  # what is being read can still be copied
+
+
+def _put_back(backup: Path, live: Path, clear: bool = True) -> None:
+    """Move ``backup`` to ``live``. With ``clear`` whatever is there is dropped first.
+
+    A file in use on either side is retried for a moment; one that stays in use is
+    left in the backup, which :func:`recover_user_mods` settles later."""
+    _drop_partial_copies(backup)
+    _mark_unfinished(backup, True)  # from here on ``live`` may be half done
+    if clear:
+        shutil.rmtree(live, ignore_errors=True)
+    live.parent.mkdir(parents=True, exist_ok=True)
+    if not live.exists():
+        with contextlib.suppress(OSError):
+            os.rename(backup, live)
+            _mark_unfinished(live, False)
+            return
+    give_up = time.monotonic() + _LOCK_PATIENCE
+    done: set[Path] = set()
+    while True:
+        problem = None
+        try:
+            for rel in _files_in(backup):
+                if rel in done:
+                    continue  # copied; the original is still in use
+                try:
+                    _put_back_file(backup / rel, live / rel)
+                    done.add(rel)
+                except OSError as exc:
+                    problem = exc
+        except OSError as exc:
+            problem = exc
+        if problem is None:
+            break
+        if time.monotonic() >= give_up:
+            log.warning("Mods in use stay in %s for now: %s", backup, problem)
+            return
+        time.sleep(_LOCK_RETRY)
+    _mark_unfinished(backup, False)
+    _remove_empty_folders(backup)
+
+
 @_moves_mods
 def disable_user_mods(cfg: Config) -> ModsState | None:
     if not cfg.mods_dir.exists():
@@ -1342,11 +1493,25 @@ def disable_user_mods(cfg: Config) -> ModsState | None:
     root = _disabled_mods_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
     # Unique suffix so two disables in the same second never nest one backup
-    # inside the other (shutil.move into an existing dir). The timestamp prefix
-    # keeps recover()'s newest-first ordering correct.
+    # inside the other. The timestamp prefix keeps recover()'s newest-first
+    # ordering correct.
     disabled = root / f"{_BACKUP_PREFIX}{datetime.now():%Y%m%d%H%M%S}_{uuid.uuid4().hex[:8]}"
     log.info("Temporarily disabling AOE4 user mods for replay launch...", extra=CONSOLE)
-    shutil.move(str(cfg.mods_dir), str(disabled))
+    try:
+        _move_aside(cfg.mods_dir, disabled)
+    except OSError as exc:
+        name = Path(exc.filename).name if exc.filename else "a file"
+        log.warning("Mods could not be moved aside", exc_info=True)
+        if isinstance(exc, PermissionError):
+            problem = f"\"{name}\" is in use by another program"
+            advice = "Close the program that uses it (or wait a moment) and press Play again."
+        else:
+            problem = f"\"{name}\" could not be moved"
+            advice = f"Windows says: {exc.strerror or exc}"
+        raise ModsInUse(
+            f"Your mods have to be moved aside for this replay, but {problem}. "
+            f"Your mods were left as they are.\n\n{advice}"
+        ) from exc
     return ModsState(original=cfg.mods_dir, disabled=disabled)
 
 
@@ -1389,17 +1554,16 @@ def _sweep_conflict_dirs(cfg: Config) -> None:
 def _settle_backup(cfg: Config, backup: Path) -> None:
     """A backup beside mods that are in place: the game fetched its subscriptions
     again, but not the mods added by hand. Those go back; what is live is never
-    replaced. The backup goes once the live folder holds all of it."""
+    replaced. After a move that was cut short, all that is missing goes back. The
+    backup goes once the live folder holds all of it."""
     try:
+        unfinished = (backup / _UNFINISHED).exists()
         for rel in sorted(_archives_relative_to(backup)):
             target = cfg.mods_dir / rel
-            if "subscriptions" in rel.parts or target.exists():
+            if target.exists() or ("subscriptions" in rel.parts and not unfinished):
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            partial = target.with_name(target.name + ".part")
-            shutil.copy2(backup / rel, partial)
-            partial.replace(target)
-            log.info("Put back a mod the game does not download itself: %s", rel.name)
+            _copy_whole(backup / rel, target)
+            log.info("Put back a mod that was missing: %s", rel.name)
         if all(_same_contents(backup / rel, cfg.mods_dir / rel)
                for rel in _archives_relative_to(backup)):
             shutil.rmtree(backup, ignore_errors=True)
@@ -1422,12 +1586,26 @@ def recover_user_mods(cfg: Config) -> None:
     """
     _sweep_conflict_dirs(cfg)
     root = _disabled_mods_root(cfg)
+    if cfg.mods_dir.exists() and not is_game_running():
+        _drop_partial_copies(cfg.mods_dir)
+        _mark_unfinished(cfg.mods_dir, False)
+        # Earlier versions could leave a backup inside the mods folder.
+        with contextlib.suppress(OSError):
+            for nested in cfg.mods_dir.glob(f"{_BACKUP_PREFIX}[0-9]*_*"):
+                if nested.is_dir():
+                    root.mkdir(exist_ok=True)
+                    os.rename(nested, root / nested.name)
+                    log.info("Took mods backup %s out of the mods folder", nested.name)
     if not root.exists():
         return
-    backups = sorted(
-        (p for p in root.iterdir() if p.is_dir() and p.name.startswith(_BACKUP_PREFIX)),
-        reverse=True,
-    )
+    try:
+        backups = sorted(
+            (p for p in root.iterdir() if p.is_dir() and p.name.startswith(_BACKUP_PREFIX)),
+            reverse=True,
+        )
+    except OSError:
+        log.warning("Could not read the mods backups; left for later", exc_info=True)
+        return
     if not backups:
         return
     if is_game_running():
@@ -1444,21 +1622,16 @@ def recover_user_mods(cfg: Config) -> None:
     newest = backups[0]
     try:
         if cfg.mods_dir.exists():
-            shutil.rmtree(cfg.mods_dir, ignore_errors=True)
-        cfg.mods_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(newest), str(cfg.mods_dir))
-        with contextlib.suppress(OSError):
-            if (cfg.mods_dir / newest.name).exists():
-                # The old folder couldn't be cleared, so the backup went inside it.
-                log.warning("Mods backup %s ended up inside the mods folder, not in its place",
-                            newest.name)
+            # An archive that is in use cannot be recognised as a mod, but is one.
+            _merge_new_archives(cfg.mods_dir, newest)
+        _put_back(newest, cfg.mods_dir)
         log.info("Recovered user mods left disabled by a previous session.", extra=CONSOLE)
     except OSError:
         log.warning("Could not recover the disabled mods backup %s", newest.name, exc_info=True)
 
 
 def _archives_relative_to(root: Path) -> set[Path]:
-    return {p.relative_to(root) for p in root.rglob("*.sga") if p.is_file()}
+    return {rel for rel in _files_in(root) if rel.suffix.lower() == ".sga"}
 
 
 def _same_contents(left: Path, right: Path) -> bool:
@@ -1492,15 +1665,10 @@ def _merge_new_archives(recreated: Path, backup: Path) -> int:
     """
     known = _archives_relative_to(backup)
     kept = 0
-    for src in sorted(recreated.rglob("*.sga")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(recreated)
+    for rel in sorted(_archives_relative_to(recreated)):
         if rel in known:
             continue
-        dest = backup / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        _copy_whole(recreated / rel, backup / rel)
         kept += 1
     return kept
 
@@ -1509,6 +1677,7 @@ def _merge_new_archives(recreated: Path, backup: Path) -> int:
 def restore_user_mods(state: ModsState | None) -> None:
     if state is None or not state.disabled.exists():
         return
+    clear = True
     if state.original.exists():
         # The game recreates the mods folder as it runs, and finding it gone it
         # re-downloads the subscriptions it knows about — so the recreated tree is
@@ -1518,24 +1687,14 @@ def restore_user_mods(state: ModsState | None) -> None:
         # rather than orphaned in a folder beside it that nothing ever cleans up.
         try:
             kept = _merge_new_archives(state.original, state.disabled)
-            shutil.rmtree(state.original, ignore_errors=True)
             if kept:
                 log.info("Kept %d mod archive(s) that appeared while the replay ran.", kept,
                          extra=CONSOLE)
         except OSError as exc:
-            # Last resort: park it rather than delete something we couldn't merge.
-            conflict = state.original.with_name(
-                f"{state.original.name}{_CONFLICT_SUFFIX}{datetime.now():%Y%m%d%H%M%S}"
-            )
-            shutil.move(str(state.original), str(conflict))
-            log.warning("Couldn't merge the recreated mods folder (%s); kept it at: %s",
-                        exc, conflict, extra=CONSOLE)
-    shutil.move(str(state.disabled), str(state.original))
-    with contextlib.suppress(OSError):
-        if (state.original / state.disabled.name).exists():
-            # The recreated folder couldn't be cleared, so the backup went inside it.
-            log.warning("Mods backup %s ended up inside the mods folder, not in its place",
-                        state.disabled.name)
+            # Nothing we couldn't save may be deleted: the backup goes back around it.
+            log.warning("Couldn't merge the recreated mods folder (%s); leaving it", exc)
+            clear = False
+    _put_back(state.disabled, state.original, clear=clear)
     log.info("AOE4 user mods restored.", extra=CONSOLE)
 
 
