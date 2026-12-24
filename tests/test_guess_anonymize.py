@@ -65,7 +65,7 @@ def test_names_ids_and_platform_ids_are_replaced() -> None:
     copy, players = anonymize.anonymize(make())
     assert [(p.name, p.profile_id) for p in players] == [ONE[:2], TWO[:2]]
     shown = anonymize.read_players(copy[:replaychat._record_stream_start(copy)])
-    assert [p.name for p in shown] == ["Target", "Player"]
+    assert [p.name for p in shown] == ["Target", " "]
     for name, profile, platform in (ONE, TWO):
         assert name.encode("utf-16-le") not in copy
         assert u32(profile) not in copy
@@ -75,7 +75,7 @@ def test_names_ids_and_platform_ids_are_replaced() -> None:
 def test_the_chat_keeps_its_words_and_times_under_the_new_names() -> None:
     before = replaychat.parse_chat_log(make())
     after = replaychat.parse_chat_log(anonymize.anonymize(make())[0])
-    assert [m.name for m in after.messages] == ["Target", "Player"]
+    assert [m.name for m in after.messages] == ["Target", " "]
     assert [(m.text, m.seconds) for m in after.messages] == [
         (m.text, m.seconds) for m in before.messages
     ]

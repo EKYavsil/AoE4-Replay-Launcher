@@ -22,8 +22,9 @@ from dataclasses import dataclass
 from .. import replaychat
 
 #: What the players are called instead, in the order the file lists them. The
-#: game opens a replay on the first player in the file.
-LABELS = ("Target", "Player")
+#: game opens a replay on the first player in the file. The other one is left
+#: nameless, as a space: a name has to have at least one character.
+LABELS = ("Target", " ")
 # Stand-in profile ids: far above any real one, and still a positive i32.
 _FIRST_PROFILE = 2_100_000_001
 
