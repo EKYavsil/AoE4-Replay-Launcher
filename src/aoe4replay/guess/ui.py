@@ -58,18 +58,21 @@ class GuessTab:
         current = self.game.current if self.game is not None else None
         return current is not None and current.state == game.READY and current.watched
 
+    @property
+    def can_start(self) -> bool:
+        """A new game would differ from this one: until a match was watched it
+        would only throw away hidden matches and download others."""
+        return not self.panel._playing and (
+            self.game is None or any(r.watched for r in self.game.rounds)
+        )
+
     # ---- the game ---------------------------------------------------------
 
     def new_game(self) -> None:
         panel = self.panel
-        if panel._playing:
+        if not self.can_start:
             return
-        underway = (
-            self.game is not None
-            and not self.game.finished
-            and any(r.watched for r in self.game.rounds)
-        )
-        if underway and not panel._confirm(
+        if self.guessing and not panel._confirm(
             "New game", "Leave this game and start a new one? Its score won't count.",
             ok="New game",
         ):

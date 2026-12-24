@@ -563,7 +563,7 @@ class Board:
     def _new_game_button(self, x: float, y: float, size: tuple[int, int], letters: int) -> None:
         self._press_button(
             "new", x, y, size, "New game", "green",
-            None if self.panel._playing else self.tab.new_game, letters,
+            self.tab.new_game if self.tab.can_start else None, letters,
         )
 
     def _draw_guess(self) -> None:

@@ -232,10 +232,25 @@ def test_a_match_for_an_older_game_version_is_replaced_not_played(
     assert tab.game.current.match.game_id != before
 
 
+def test_a_game_nobody_watched_yet_is_not_replaced(tab: ui.GuessTab) -> None:
+    assert tab.can_start
+    tab.new_game()
+    untouched = tab.game
+    matches = [r.match for r in untouched.rounds]
+    for _ in range(20):
+        tab.new_game()
+    assert not tab.can_start
+    assert tab.game is untouched
+    assert [r.match for r in untouched.rounds] == matches
+    assert tab.panel.said == []
+    tab.watch(tab.game.current)
+    assert not tab.can_start  # not during the replay either
+    tab.panel._playing = False
+    assert tab.can_start
+
+
 def test_leaving_a_game_underway_is_confirmed(tab: ui.GuessTab) -> None:
     tab.new_game()
-    tab.new_game()
-    assert tab.panel.said == []  # nothing was watched yet
     tab.watch(tab.game.current)
     tab.panel._playing = False
     underway = tab.game
