@@ -122,6 +122,8 @@ from . import (  # noqa: E402
 from . import (  # noqa: E402
     ui_theme as theme,
 )
+from .guess import TAB_NAME as GUESS_TAB  # noqa: E402
+from .guess.ui import GuessTab  # noqa: E402
 
 # ---- palette / glyphs -----------------------------------------------------
 
@@ -341,7 +343,11 @@ INFO_GITHUB_URL = "https://github.com/EKYavsil/AoE4-Replay-Launcher"
 # own in the toolbar's counter slot (see Panel._counter_label). Every stage of
 # the notification path has to agree on the list, which is why it lives here
 # rather than being spelled out at each gate.
-_COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head")
+_COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head", GUESS_TAB)
+# The header tabs, in order.
+_TAB_ORDER = ("Profile games", "Custom games", "Head-to-head", "Saved builds", GUESS_TAB)
+# Five titles only fit the header at this size.
+_NAV_TITLE_SIZE = 21
 
 # How long after a list's contents change no hover may open. Hit regions are
 # rebuilt the instant rows are drawn, and the pointer is often already resting
@@ -2594,7 +2600,7 @@ class Panel(ctk.CTk):
         profile_width = sizes["profile_control"]
         action_width = sizes["profile_action"]
         if initial_layout or previous_signature[2] != profile_control_width:
-            for box in (self.p_entry, self.c_entry, self.dl_search):
+            for box in (self.p_entry, self.c_entry, self.dl_search, self.guess.entry):
                 box.configure(width=profile_width)
         if initial_layout or previous_signature[3] != h2h_entry_width:
             self.entry1.configure(width=sizes["h2h_entry"])
@@ -2628,7 +2634,8 @@ class Panel(ctk.CTk):
         if density_changed:
             self.notification_count_slot.configure(width=200 if compact else 240)
             for counter in (
-                self.p_status, getattr(self, "c_status", None), getattr(self, "h_status", None)
+                self.p_status, getattr(self, "c_status", None),
+                getattr(self, "h_status", None), getattr(self, "g_status", None),
             ):
                 if counter is not None:
                     counter.configure(
@@ -2638,7 +2645,7 @@ class Panel(ctk.CTk):
             self._place_notification_bar(compact=compact)
         if compact:
             if nav_changed:
-                # The 500 px brand lockup is hidden at this density, so the four-tab
+                # The 500 px brand lockup is hidden at this density, so the tab
                 # canvas can stay centred — except near the 1180 px minimum window,
                 # where centring would slide its right edge under the window
                 # controls. Nudge left by exactly the overlap, and only then.
@@ -2921,10 +2928,11 @@ class Panel(ctk.CTk):
             "Custom games": "Custom Games",
             "Head-to-head": "Head to Head",
             "Saved builds": "Saved Builds",
+            GUESS_TAB: GUESS_TAB,
         }
         for name, display_title in tab_titles.items():
             # Active and inactive states are derived from this exact same bold
-            # 25 px mask. Only the metal colour changes, never size or weight.
+            # mask. Only the metal colour changes, never size or weight.
             self._tab_active_images[name] = self._nav_title_photo(
                 display_title, active=True
             )
@@ -3078,18 +3086,22 @@ class Panel(ctk.CTk):
         self.custom_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
         self.h2h_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
         self.saved_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
+        self.guess_tab = ctk.CTkFrame(self.tab_content, fg_color=PANEL, corner_radius=0)
         for textured_tab in (
             self.tab_content,
             self.profile_tab,
             self.custom_tab,
             self.h2h_tab,
             self.saved_tab,
+            self.guess_tab,
         ):
             self._texture_frame(textured_tab)
         self._build_profile_tab(self.profile_tab)
         self._build_custom_tab(self.custom_tab)
         self._build_h2h_tab(self.h2h_tab)
         self._build_saved_tab(self.saved_tab)
+        self.guess = GuessTab(self, self.guess_tab)
+        self.g_status = self.guess.status
         self._switch_tab("Profile games")
 
         dl_shell = ctk.CTkFrame(self.download_pane, **theme.panel_style(strong=True))
@@ -3737,6 +3749,7 @@ class Panel(ctk.CTk):
             ("Custom games", self.custom_tab),
             ("Head-to-head", self.h2h_tab),
             ("Saved builds", self.saved_tab),
+            (GUESS_TAB, self.guess_tab),
         ):
             if tab_name == name:
                 frame.pack(fill="both", expand=True)
@@ -3769,6 +3782,7 @@ class Panel(ctk.CTk):
             "Profile games": getattr(self, "p_status", None),
             "Custom games": getattr(self, "c_status", None),
             "Head-to-head": getattr(self, "h_status", None),
+            GUESS_TAB: getattr(self, "g_status", None),
         }.get(getattr(self, "_active_tab", "Profile games"))
 
     def _show_profile_status(self) -> None:
@@ -3786,7 +3800,7 @@ class Panel(ctk.CTk):
                 before=self.notification_cancel_slot,
             )
         active = self._counter_label()
-        for name in ("p_status", "c_status", "h_status"):
+        for name in ("p_status", "c_status", "h_status", "g_status"):
             label = getattr(self, name, None)
             if label is None or label is active:
                 continue
@@ -3884,6 +3898,7 @@ class Panel(ctk.CTk):
             "Custom games": getattr(self, "custom_search_bar", None),
             "Head-to-head": getattr(self, "h2h_search_bar", None),
             "Saved builds": getattr(self, "saved_section_bar", None),
+            GUESS_TAB: getattr(getattr(self, "guess", None), "search_bar", None),
         }.get(getattr(self, "_active_tab", "Profile games"))
 
     def _ensure_notice_canvas_item(
@@ -4121,21 +4136,30 @@ class Panel(ctk.CTk):
     def _header_nav_geometry(
         self,
     ) -> tuple[tuple[str, int, int], ...]:
-        """Return the reference-aligned hit/rule bounds for each header tab.
+        """Return the hit/rule bounds for each header tab.
 
-        Four 25 px titles carry 668 px of lettering, so the slots no longer share
-        one fixed width: each hugs its own title plus 8 px, with 22 px between
-        them, inside a 780 px canvas. There is a single table because clearing
-        the 500 px brand lockup is now the canvas *offset*'s job (see
-        ``_header_nav_parent_configure``) rather than a wider first margin.
+        Each slot hugs its own title plus 8 px, and the gaps share what is left
+        of the 6-772 px span inside the 780 px canvas. Clearing the 500 px brand
+        lockup is the canvas *offset*'s job (see ``_header_nav_parent_configure``)
+        rather than a wider first margin.
         """
 
-        return (
-            ("Profile games", 6, 183),
-            ("Custom games", 205, 393),
-            ("Head-to-head", 415, 586),
-            ("Saved builds", 608, 772),
-        )
+        cached = getattr(self, "_nav_geometry_cache", None)
+        if cached is not None:
+            return cached
+        slots = []
+        for name in _TAB_ORDER:
+            image = self._tab_active_images.get(name)
+            slots.append((name, (image.width() if image is not None else 120) + 8))
+        left, right = 6, 772
+        gap = (right - left - sum(width for _, width in slots)) / (len(slots) - 1)
+        geometry = []
+        x = float(left)
+        for name, width in slots:
+            geometry.append((name, round(x), round(x + width)))
+            x += width + gap
+        self._nav_geometry_cache = tuple(geometry)
+        return self._nav_geometry_cache
 
     def _draw_header_navigation(self) -> None:
         """Composite transparent tab art and its rule over the live backdrop."""
@@ -4377,9 +4401,8 @@ class Panel(ctk.CTk):
                 return
 
     def _header_nav_step(self, delta: int) -> None:
-        tabs = ("Profile games", "Custom games", "Head-to-head", "Saved builds")
-        index = (tabs.index(self._active_tab) + delta) % len(tabs)
-        self._switch_tab(tabs[index])
+        index = (_TAB_ORDER.index(self._active_tab) + delta) % len(_TAB_ORDER)
+        self._switch_tab(_TAB_ORDER[index])
 
     def _header_nav_previous(self, _event: tk.Event) -> str:
         self._header_nav_step(-1)
@@ -5351,14 +5374,14 @@ class Panel(ctk.CTk):
         return image
 
     def _nav_title_photo(self, text: str, *, active: bool) -> tk.PhotoImage | None:
-        """Render every tab from one 25 px bold mask; vary colour only."""
+        """Render every tab from one bold mask; vary colour only."""
 
         state = "active" if active else "inactive"
         key = f"__nav_title__/{state}/{text}"
         if key in self._texture_photos:
             return self._texture_photos[key]
         try:
-            source = _gold_text_raster(text, 25)
+            source = _gold_text_raster(text, _NAV_TITLE_SIZE)
             if not active:
                 alpha = source.getchannel("A")
                 neutral = ImageEnhance.Color(source).enhance(0.08)
@@ -9152,6 +9175,7 @@ class Panel(ctk.CTk):
             self.downloads._clear_hover()
             self.downloads.canvas.configure(cursor="arrow")
             self.downloads.refresh(immediate=True)
+            self.guess.refresh()
         if hasattr(self, "dl_delete_all_btn"):
             self.dl_delete_all_btn.configure(
                 state="disabled" if self._replay_actions_locked() else "normal"
@@ -10027,6 +10051,7 @@ class Panel(ctk.CTk):
         # Don't clean while a play/reconstruction is active — its build dir is in
         # use (and a game may be running); startup cleanup catches it next time.
         if not self._playing:
+            self.guess.close()
             try:
                 buildcache.cleanup(self.cfg)
             except Exception:  # noqa: BLE001 - startup cleanup tries again
@@ -10048,6 +10073,7 @@ class Panel(ctk.CTk):
         built_size: int = 0,
     ) -> None:
         self._set_playing(False)
+        self.guess.playback_finished()
         self._playing_name = ""
         self._cancel_event = None
         if self._closed_hidden:  # nobody is looking: no dialogs, just leave

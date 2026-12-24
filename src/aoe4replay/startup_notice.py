@@ -15,13 +15,12 @@ from typing import TYPE_CHECKING
 import customtkinter as ctk
 
 from . import ui_theme as theme
+from .guess import TAB_NAME  # the tab the notice opens
 
 if TYPE_CHECKING:
     from .panel import Panel
 
 _log = logging.getLogger(__name__)
-# The tab the notice opens.
-TAB_NAME = "Guess the Elo"
 # The "Don't show again" choice.
 SETTINGS_FILE = "guess-the-elo-notice.json"
 POSTER = Path(__file__).with_name("assets") / "startup-notice.webp"

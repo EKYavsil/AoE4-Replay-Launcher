@@ -164,12 +164,15 @@ def factory_reset(cfg: Config) -> None:
         root / ".aoe4-restore",  # restore scratch
         root / ".exever",        # exe-version harvest cache
         root / "tools",          # DepotDownloader / restic binaries (re-downloaded)
+        root / "data" / "guess-the-elo",  # matches prepared for the guessing game
     ):
         _force_rmtree(directory)
     for file in (
         root / ".restic-password",   # regenerated for the fresh store
         root / "config.local.toml",  # drops the cached Steam username -> signed out
         *files_set_aside(root),  # and any older one that could not be read
+        root / "data" / "guess-the-elo.json",         # the guessing game's results
+        root / "data" / "guess-the-elo-notice.json",  # its start-up notice's choice
     ):
         try:
             file.unlink(missing_ok=True)
