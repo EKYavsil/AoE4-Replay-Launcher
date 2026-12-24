@@ -56,6 +56,7 @@ RATE_LIMIT_MSG = (
     "network for making too many requests (HTTP 429). Please wait a few minutes and "
     "try again."
 )
+UNREADABLE_MSG = "couldn't reach aoe4world (unexpected response)"
 
 # aoe4world civilization id -> short tag shown in match rows.
 _CIV_ABBREV = {
@@ -143,7 +144,7 @@ def _get_json(url: str, strict: bool = False, hurry: bool = True) -> Any | None:
     except ratelimit.RateLimited as exc:
         detail = str(exc)  # paused after a 429: asking again now is the problem
     except ValueError:
-        detail = "couldn't reach aoe4world (unexpected response)"
+        detail = UNREADABLE_MSG
     except TimeoutError:
         detail = "aoe4world is not answering right now; try again in a few minutes"
     except Exception as exc:  # noqa: BLE001 - network: treat as a soft failure
@@ -246,10 +247,11 @@ def search_players(query: str, limit: int = 25, max_pages: int = 4) -> list[dict
     seen: set = set()
     uniq: list[dict] = []
     for player in collected:
-        if (player.get("name") or "").strip().lower() != target:
+        name = player.get("name") if isinstance(player, dict) else None
+        if not isinstance(name, str) or name.strip().lower() != target:
             continue
         pid = player.get("profile_id")
-        if pid and pid not in seen:
+        if isinstance(pid, int) and pid and pid not in seen:
             seen.add(pid)
             uniq.append(player)
     # most recently active accounts first (ISO timestamps sort chronologically)

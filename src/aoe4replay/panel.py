@@ -7583,6 +7583,42 @@ class Panel(ctk.CTk):
             return aoe4world.RATE_LIMIT_MSG
         return f"Something went wrong contacting {service}."
 
+    @staticmethod
+    def _game_rows(
+        games: list, profile_id: int, opponent: int | None, until: date | None
+    ) -> list[dict]:
+        """The rows for one page of games, seen from ``profile_id``. Without an
+        ``opponent`` each game's own is shown. A malformed game loses only its row;
+        when not one can be read, that is reported as a failed request."""
+        rows: list[dict] = []
+        unreadable = 0
+        for game in games:
+            try:
+                other = aoe4world._opponent_of(game, profile_id) if opponent is None else opponent
+                if other is None:
+                    continue
+                row = aoe4world.match_summary(game, profile_id, other)
+                if not row["game_id"]:
+                    continue
+                # client-side upper bound (the API has no 'until'); since handles the lower
+                if until and row["started_at"] and row["started_at"].date() > until:
+                    continue
+                row["_id1"], row["_id2"] = profile_id, other
+                row["_all_ids"] = [profile_id, other] + [
+                    p for p in aoe4world._player_ids(game) if p not in (profile_id, other)
+                ]
+            except Exception:  # noqa: BLE001 - whatever is wrong with it, the others are fine
+                if not unreadable:
+                    _log.warning("Skipping a game aoe4world sent malformed", exc_info=True)
+                unreadable += 1
+            else:
+                rows.append(row)
+        if unreadable:
+            _log.warning("%d of %d game(s) could not be read", unreadable, len(games))
+            if unreadable == len(games):
+                raise aoe4world.Aoe4WorldError(aoe4world.UNREADABLE_MSG)
+        return rows
+
     def _show_waiting(self, label, text: str) -> None:
         """Show ``text`` while a request runs, and say so if the answer takes long."""
         label.configure(text=text)
@@ -7995,23 +8031,11 @@ class Panel(ctk.CTk):
                 opponent=id2,
                 civilization=self._h2h_civ,
             )
+            summaries = self._game_rows(games, id1, id2, self._h2h_until)
         except Exception as exc:  # noqa: BLE001 - report instead of wedging the UI
             msg = self._api_error_text(exc)
             self.after(0, lambda: self._h2h_failed(msg))
             return
-        until = self._h2h_until
-        summaries = []
-        for game in games:
-            s = aoe4world.match_summary(game, id1, id2)
-            if not s["game_id"]:
-                continue
-            if until and s["started_at"] and s["started_at"].date() > until:
-                continue
-            s["_id1"], s["_id2"] = id1, id2
-            s["_all_ids"] = [id1, id2] + [
-                p for p in aoe4world._player_ids(game) if p not in (id1, id2)
-            ]
-            summaries.append(s)
         self._h2h_page_cache[page] = (summaries, len(games))
         self._h2h_total = total
         _log.info("Head-to-head %s vs %s page %d: %d game(s), %d shown (total %s)",
@@ -8446,27 +8470,11 @@ class Panel(ctk.CTk):
                 leaderboard=self._pg_mode,
                 civilization=self._pg_civ,
             )
+            summaries = self._game_rows(games, pid, None, self._pg_until)
         except Exception as exc:  # noqa: BLE001 - report instead of wedging the UI
             msg = self._api_error_text(exc)
             self.after(0, lambda: self._profile_failed(msg))
             return
-        until = self._pg_until
-        summaries = []
-        for game in games:
-            opponent = aoe4world._opponent_of(game, pid)
-            if opponent is None:
-                continue
-            s = aoe4world.match_summary(game, pid, opponent)
-            if not s["game_id"]:
-                continue
-            # client-side upper bound (the API has no 'until'); since handles the lower
-            if until and s["started_at"] and s["started_at"].date() > until:
-                continue
-            s["_id1"], s["_id2"] = pid, opponent
-            s["_all_ids"] = [pid, opponent] + [
-                p for p in aoe4world._player_ids(game) if p not in (pid, opponent)
-            ]
-            summaries.append(s)
         self._pg_page_cache[page] = (summaries, len(games))
         self._pg_total = total
         _log.info("Profile %s page %d: %d game(s) from aoe4world, %d shown (total %s)",
