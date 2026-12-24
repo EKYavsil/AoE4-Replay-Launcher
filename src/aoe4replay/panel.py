@@ -349,12 +349,11 @@ def _gold_text_raster(
 
 INFO_GITHUB_URL = "https://github.com/EKYavsil/AoE4-Replay-Launcher"
 
-# Tabs whose match count and loading state are reported through the shared
-# `p_status` label in the toolbar's counter slot. Only one of them is ever on
-# screen, so they can share the label — but every stage of the notification
-# path has to agree on the list, which is why it lives here rather than being
-# spelled out at each gate.
-_COUNTER_TABS = ("Profile games", "Custom games")
+# Tabs whose match count and loading state are reported through a label of their
+# own in the toolbar's counter slot (see Panel._counter_label). Every stage of
+# the notification path has to agree on the list, which is why it lives here
+# rather than being spelled out at each gate.
+_COUNTER_TABS = ("Profile games", "Custom games", "Head-to-head")
 # recap: decided once per start, so the tab can't vanish under the user.
 _RECAP_ON = recap.is_active()
 # The header tabs, in order.
@@ -2652,7 +2651,9 @@ class Panel(ctk.CTk):
         # remaining width.
         if density_changed:
             self.notification_count_slot.configure(width=200 if compact else 240)
-            for counter in (self.p_status, getattr(self, "c_status", None)):
+            for counter in (
+                self.p_status, getattr(self, "c_status", None), getattr(self, "h_status", None)
+            ):
                 if counter is not None:
                     counter.configure(
                         width=188 if compact else 228,
@@ -3804,12 +3805,13 @@ class Panel(ctk.CTk):
     def _counter_label(self):
         """The counter label belonging to the visible tab, or None for the rest.
 
-        Profile Games and Custom each own one and share the toolbar slot; without
-        this, whichever searched last would have its count read as the other's.
+        Each search tab owns one and they share the toolbar slot; without this,
+        whichever searched last would have its count read as the others'.
         """
         return {
             "Profile games": getattr(self, "p_status", None),
             "Custom games": getattr(self, "c_status", None),
+            "Head-to-head": getattr(self, "h_status", None),
             recap.TAB_NAME: getattr(getattr(self, "recap", None), "status", None),  # recap
         }.get(getattr(self, "_active_tab", "Profile games"))
 
@@ -3828,7 +3830,8 @@ class Panel(ctk.CTk):
                 before=self.notification_cancel_slot,
             )
         active = self._counter_label()
-        for label in (getattr(self, "p_status", None), getattr(self, "c_status", None)):
+        for name in ("p_status", "c_status", "h_status"):
+            label = getattr(self, name, None)
             if label is None or label is active:
                 continue
             label.pack_forget()
@@ -3860,7 +3863,7 @@ class Panel(ctk.CTk):
             if getattr(self, "_active_tab", "Profile games") in _COUNTER_TABS:
                 self._show_profile_status()
         else:
-            self.notification_count_slot.pack_forget()
+            self._sync_toolbar_notice()  # the text is drawn on the toolbar: erase it there
 
     def _inline_notification_changed(self, channel: str, text: str) -> None:
         """Show only the newest notification in place of the MATCHES value."""
@@ -6198,6 +6201,20 @@ class Panel(ctk.CTk):
             self.h_filter_clear,
         ):
             control.configure(height=48, corner_radius=0)
+        self.h_status = SwitchingLabel(
+            self.notification_count_slot,
+            on_text_change=self._profile_status_changed,
+            text="",
+            width=228,
+            height=40,
+            font=self.font_bold,
+            text_color=GOLD_BRIGHT,
+            fg_color="transparent",
+            corner_radius=0,
+            anchor="e",
+            justify="center",
+            wraplength=218,
+        )
         # far-right refresh: reload this head-to-head from page 1 with a fresh API
         # call. Packed only once matches are actually listed (see _h2h_render_page).
         matches_shell = ctk.CTkFrame(parent, **theme.panel_style(strong=True))
@@ -7543,6 +7560,7 @@ class Panel(ctk.CTk):
         the search ended with an error / no results — so the Search button can be
         re-enabled without leaving a window for an overlapping search."""
         if len(query) < 2:
+            self._clear_waiting(status)
             self._info("Invalid", "Enter a profile ID, or a name (2+ characters).")
             if on_ready is not None:
                 on_ready()
@@ -7619,23 +7637,40 @@ class Panel(ctk.CTk):
                 raise aoe4world.Aoe4WorldError(aoe4world.UNREADABLE_MSG)
         return rows
 
+    def _can_search(self, *values: str) -> bool:
+        """Whether every field holds something to look up; says so if not. Asked
+        before a search starts, so a refused one leaves the tab as it was."""
+        if all(value.isdigit() or len(value) >= 2 for value in values):
+            return True
+        self._info("Invalid", "Enter a profile ID, or a name (2+ characters).")
+        return False
+
     def _show_waiting(self, label, text: str) -> None:
         """Show ``text`` while a request runs, and say so if the answer takes long."""
         label.configure(text=text)
-        jobs = self.__dict__.setdefault("_waiting_jobs", {})
-        if label in jobs:
-            self.after_cancel(jobs[label])
+        late = f"{text} no answer yet, still trying"
+        waits = self.__dict__.setdefault("_waits", {})
+        if label in waits:
+            self.after_cancel(waits[label][0])
 
         def still_waiting() -> None:
-            del jobs[label]
             if label.cget("text") == text:  # nothing newer is shown
-                label.configure(text=f"{text} no answer yet, still trying")
+                label.configure(text=late)
 
-        jobs[label] = self.after(SLOW_ANSWER_MS, still_waiting)
+        waits[label] = (self.after(SLOW_ANSWER_MS, still_waiting), (text, late))
+
+    def _clear_waiting(self, label) -> None:
+        """Take back what ``_show_waiting`` wrote, for a search that ends without a
+        result to replace it. A newer text is left alone."""
+        job, texts = self.__dict__.setdefault("_waits", {}).pop(label, (None, ()))
+        if job is not None:
+            self.after_cancel(job)
+        if label.cget("text") in texts:
+            label.configure(text="")
 
     def _h2h_failed(self, message: str) -> None:
         self._set_h2h_busy(False)
-        self.status.configure(text=message)
+        self.h_status.configure(text=message)
 
     def _profile_failed(self, message: str) -> None:
         self._set_profile_busy(False)
@@ -7870,9 +7905,11 @@ class Panel(ctk.CTk):
             return
         v1 = self.entry1.get().strip()
         v2 = self.entry2.get().strip()
+        if not self._can_search(v1, v2):
+            return
         self._drop_h2h_filter()  # a fresh search isn't bound by an old date range
         self._set_h2h_busy(True)
-        self._show_waiting(self.status, "Resolving…")
+        self._show_waiting(self.h_status, "Resolving…")
         threading.Thread(target=self._h2h_resolve, args=(v1, v2), daemon=True).start()
 
     def _drop_h2h_filter(self) -> None:
@@ -7908,7 +7945,7 @@ class Panel(ctk.CTk):
         # then field 2 (if a name), then list the matches automatically.
         if r1[0] == "name":  # field 1 is a name (or numeric non-profile) -> pick one
             self._suggest(
-                r1[1], self.matches, self.status, self.entry1,
+                r1[1], self.matches, self.h_status, self.entry1,
                 after_pick=lambda pid: self._h2h_pick2(pid, r2),
                 on_ready=lambda: self._set_h2h_busy(False),
             )
@@ -7921,7 +7958,7 @@ class Panel(ctk.CTk):
         if r2[0] == "name":
             self._set_h2h_busy(True)  # disable again during the field-2 fetch
             self._suggest(
-                r2[1], self.matches, self.status, self.entry2,
+                r2[1], self.matches, self.h_status, self.entry2,
                 after_pick=lambda pid: self._h2h_begin(id1, pid),
                 on_ready=lambda: self._set_h2h_busy(False),
             )
@@ -7931,6 +7968,7 @@ class Panel(ctk.CTk):
     def _h2h_begin(self, id1: int, id2: int) -> None:
         if id1 == id2:
             self._set_h2h_busy(False)
+            self._clear_waiting(self.h_status)
             self._info("Invalid", "Enter two different profiles.")
             return
         self._start_h2h(id1, id2)
@@ -7951,7 +7989,7 @@ class Panel(ctk.CTk):
             self.h_filter_clear.pack(
                 side="left", padx=0, pady=19, after=self.search_btn
             )
-        self._show_waiting(self.status, "Searching…")
+        self._show_waiting(self.h_status, "Searching…")
         threading.Thread(target=self._h2h_page_begin, args=(id1, id2), daemon=True).start()
 
     def _h2h_page_begin(self, id1: int, id2: int) -> None:
@@ -8017,7 +8055,7 @@ class Panel(ctk.CTk):
             return
         if self._h2h_ids is None:
             return
-        self._show_waiting(self.status, "Searching…")  # pager already locked by the caller
+        self._show_waiting(self.h_status, "Searching…")  # pager already locked by the caller
         id1, id2 = self._h2h_ids
         threading.Thread(target=self._h2h_worker, args=(id1, id2, page), daemon=True).start()
 
@@ -8056,7 +8094,7 @@ class Panel(ctk.CTk):
         self._set_scrollbar_visible(self.matches, len(summaries) > 5)
         self.after(0, lambda: self._scroll_to_top(self.matches))
         count = len(summaries)
-        self.status.configure(text=f"{count} match(es)." if count else "No matches found.")
+        self.h_status.configure(text=f"{count} match(es)." if count else "No matches found.")
         self._h2h_update_pager(page, raw_count)
 
     def _h2h_update_pager(self, page: int, raw_count: int) -> None:
@@ -8231,7 +8269,7 @@ class Panel(ctk.CTk):
         self.matches._parent_frame.pack_configure(pady=(0, 4))
         self.h_refresh_btn.pack_forget()
         self._clear_surface_children(self.matches)
-        self.status.configure(text="")
+        self.h_status.configure(text="")
         self.notify.configure(text="")
 
     # ---- profile games (paginated on demand) ------------------------------
@@ -8240,6 +8278,8 @@ class Panel(ctk.CTk):
         if self._pg_searching:
             return
         value = self.p_entry.get().strip()
+        if not self._can_search(value):
+            return
         self._drop_profile_filter()  # a fresh search isn't bound by an old date range
         if not self.p_status.winfo_manager():
             self._show_profile_status()
@@ -8286,6 +8326,8 @@ class Panel(ctk.CTk):
         if self._cg_searching:
             return
         value = self.c_entry.get().strip()
+        if not self._can_search(value):
+            return
         if not self.c_status.winfo_manager():
             self._show_profile_status()
         self._set_custom_busy(True)
