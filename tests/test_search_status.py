@@ -35,7 +35,7 @@ def window():
 
 @pytest.mark.parametrize("values, allowed", [
     (("ab",), True), (("7",), True), (("7", "ab"), True),
-    (("",), False), (("a",), False), (("7", ""), False), (("", "7"), False),
+    (("a",), True), (("",), False), (("7", ""), False), (("", "7"), False),
 ])
 def test_what_can_be_searched(window, values, allowed):
     assert window._can_search(*values) is allowed
@@ -44,7 +44,7 @@ def test_what_can_be_searched(window, values, allowed):
 
 @pytest.mark.parametrize("search, busy, entries", [
     ("on_profile_search", "_pg_searching", {"p_entry": " "}),
-    ("on_custom_search", "_cg_searching", {"c_entry": "a"}),
+    ("on_custom_search", "_cg_searching", {"c_entry": ""}),
     ("on_search", "_searching", {"entry1": "", "entry2": "7"}),
     ("on_search", "_searching", {"entry1": "7", "entry2": ""}),
 ])
@@ -55,18 +55,6 @@ def test_a_refused_search_touches_nothing(window, search, busy, entries):
         setattr(window, name, SimpleNamespace(get=lambda value=value: value))
     getattr(Panel, search)(window)
     assert len(window.dialogs) == 1 and not window.jobs
-
-
-@pytest.mark.parametrize("late", [False, True])
-def test_a_name_too_short_takes_the_waiting_text_back(window, late):
-    # A single digit passes as an ID and turns into a name when no such ID exists.
-    status = Label()
-    window._show_waiting(status, "Resolving\u2026")
-    if late:
-        window.jobs[0]()
-        assert "still trying" in status.text
-    Panel._suggest(window, "5", None, status, None, None, lambda: window.ready.append(1))
-    assert status.text == "" and window.dialogs and window.ready and not window.jobs
 
 
 def test_the_same_profile_twice_takes_the_waiting_text_back(window):

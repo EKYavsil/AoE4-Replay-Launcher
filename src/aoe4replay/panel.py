@@ -7604,12 +7604,6 @@ class Panel(ctk.CTk):
         ``on_ready`` (if given) fires once fetching stops — the list is shown, or
         the search ended with an error / no results — so the Search button can be
         re-enabled without leaving a window for an overlapping search."""
-        if len(query) < 2:
-            self._clear_waiting(status)
-            self._info("Invalid", "Enter a profile ID, or a name (2+ characters).")
-            if on_ready is not None:
-                on_ready()
-            return
         if isinstance(frame, VirtualListCanvas):
             frame.clear()
         else:
@@ -7685,9 +7679,9 @@ class Panel(ctk.CTk):
     def _can_search(self, *values: str) -> bool:
         """Whether every field holds something to look up; says so if not. Asked
         before a search starts, so a refused one leaves the tab as it was."""
-        if all(value.isdigit() or len(value) >= 2 for value in values):
+        if all(values):
             return True
-        self._info("Invalid", "Enter a profile ID, or a name (2+ characters).")
+        self._info("Invalid", "Enter a profile ID or a name.")
         return False
 
     def _show_waiting(self, label, text: str) -> None:
