@@ -100,7 +100,7 @@ class Screen:
 @pytest.fixture(autouse=True)
 def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in (("LOG_POLL", 0.01), ("LOOK_EVERY", 0.001), ("LOOK_FOR", 0.6),
-                        ("LOOK_AGAIN", 0.001), ("AFTER_CLICK", 0.001)):
+                        ("LOOK_AGAIN", 0.001), ("AFTER_CLICK", 0.001), ("SETTLE", 0.0)):
         monkeypatch.setattr(FreeCameraCloser, name, value)
 
     # The real search is tested above; here only what is done with its answer.
@@ -153,13 +153,56 @@ def test_later_in_the_match_the_speed_is_left_alone(
     assert stand_in.clicks == clicks
 
 
-@pytest.mark.parametrize(("change", "result"), [
-    ({"front": False}, NOT_FOUND), ({"held": True}, STILL_ON),
-], ids=["behind", "held"])
-def test_no_click_while_the_viewer_is_busy(tmp_path, change, result) -> None:
+def test_no_click_while_the_viewer_is_busy(tmp_path: Path) -> None:
     stand_in = Screen(on=True)
-    vars(stand_in).update(change)
-    assert set_up(tmp_path, stand_in) == result
+    stand_in.held = True
+    assert set_up(tmp_path, stand_in) == STILL_ON
+    assert stand_in.clicks == []
+
+
+def test_time_away_from_the_game_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FreeCameraCloser, "LOOK_FOR", 0.1)
+    monkeypatch.setattr(FreeCameraCloser, "FASTER_WITHIN", 0.1)
+    stand_in = Screen(on=True)
+    stand_in.front = False
+    threading.Timer(0.4, setattr, (stand_in, "front", True)).start()
+    assert set_up(tmp_path, stand_in) == CLOSED
+    assert stand_in.clicks == [TOGGLE, PLUS]
+
+
+def test_the_game_is_given_a_moment_after_the_viewer_comes_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Drowsy(Screen):
+        """Misses clicks for a while after it came to the front."""
+
+        def come_back(self) -> None:
+            self.awake = time.monotonic() + 0.1
+            self.front = True
+
+        def click(self, spots: list[tuple[int, int]]) -> int:
+            if time.monotonic() < self.awake:
+                self.clicks += spots
+                return len(spots)
+            return super().click(spots)
+
+    monkeypatch.setattr(FreeCameraCloser, "SETTLE", 0.25)
+    stand_in = Drowsy(on=True)
+    stand_in.front = False
+    threading.Timer(0.05, stand_in.come_back).start()
+    assert set_up(tmp_path, stand_in) == CLOSED
+    assert stand_in.clicks == [TOGGLE, PLUS]
+    assert stand_in.speed == 2
+
+
+def test_a_replay_that_ends_behind_other_windows_is_left_alone(tmp_path: Path) -> None:
+    stand_in = Screen(on=True)
+    stand_in.front = False
+    waiting = closer(tmp_path, stand_in, [])
+    threading.Timer(0.1, waiting.stop).start()
+    assert waiting._set_up(TEMPLATES) == STOPPED
     assert stand_in.clicks == []
 
 

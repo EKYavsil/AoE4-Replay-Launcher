@@ -227,10 +227,13 @@ class FreeCameraCloser:
     SURELY_STARTED = 90.0
     LOOK_EVERY = 0.4
     LOOK_AGAIN = 0.1     # once something was recognised
-    LOOK_FOR = 60.0      # s after the match started
+    # Both in seconds of the match with the game in front: a viewer who is
+    # elsewhere when it starts finds it set up the same way on coming back.
+    LOOK_FOR = 60.0
+    FASTER_WITHIN = 6.0  # later the speed is the viewer's
+    SETTLE = 1.5         # s after coming back: the game misses clicks until then
     AFTER_CLICK = 0.6
     MAX_CLICKS = 5
-    FASTER_WITHIN = 6.0  # s after the match started; later the speed is the viewer's
 
     def __init__(
         self, log_path: Path, on_started: Callable[[], None],
@@ -280,19 +283,30 @@ class FreeCameraCloser:
 
     def _set_up(self, templates: dict[bool, Image.Image]) -> str:
         screen = self._screen
-        started = time.monotonic()
+        watched = 0.0    # s the game was in front so far
+        last: float | None = None  # when it was last seen there
+        ready = 0.0      # when it takes clicks again
+        away = False
         clicks = 0
         faster = False   # + was pressed
         recognised = False
         seen: bool | None = None  # the state the previous look found
-        while time.monotonic() < started + self.LOOK_FOR:
+        while watched < self.LOOK_FOR:
             if self._stop.wait(self.LOOK_EVERY if seen is None else self.LOOK_AGAIN):
                 return STOPPED
             window = screen.in_front()
-            toggle = None
-            if window is not None:
-                picture, left, top = screen.picture(window)
-                toggle = find_toggle(picture, templates)
+            if window is None:
+                last = seen = None
+                away = True
+                continue
+            now = time.monotonic()
+            if away:
+                away = False
+                ready = now + self.SETTLE
+            watched += now - last if last is not None else 0.0
+            last = now
+            picture, left, top = screen.picture(window)
+            toggle = find_toggle(picture, templates)
             if toggle is None:
                 seen = None
                 continue
@@ -301,13 +315,13 @@ class FreeCameraCloser:
                 continue
             recognised = True
             spots = [(toggle.x, toggle.y)] if toggle.on else []
-            if not faster and time.monotonic() < started + self.FASTER_WITHIN:
+            if not faster and watched < self.FASTER_WITHIN:
                 spots.append(toggle.plus)
             if not spots:
                 return CLOSED if clicks else ALREADY_OFF
             if toggle.on and clicks == self.MAX_CLICKS:
                 return STILL_ON
-            if screen.busy() or screen.in_front() != window:
+            if now < ready or screen.busy() or screen.in_front() != window:
                 continue
             seen = None
             clicked = screen.click([(left + x, top + y) for x, y in spots])
