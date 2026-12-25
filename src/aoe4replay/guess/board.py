@@ -723,9 +723,12 @@ class Board:
         if notice is not None:
             return
         score = playing.score if playing is not None else 0
-        for x, name, value, colour in (
-            (width - 250, "SCORE", score, theme.GOLD_BRIGHT),
-            (width - 80, "BEST", self.tab.record.best, theme.TEXT_SOFT),
+        for x, name, icon, value, colour in (
+            (width - 250, "SCORE", "score", score, theme.TEXT),
+            (width - 80, "BEST", "best-score", self.tab.record.best, theme.GOLD_BRIGHT),
         ):
+            photo = self._asset(f"guess/{icon}.png", (42, 42))
+            if photo is not None:
+                canvas.create_image(x - 68, middle, image=photo, tags="strip")
             write(x, middle - 14, name, 13, theme.MUTED, "center")
             write(x, middle + 11, f"{value:,}", 25, colour, "center")
