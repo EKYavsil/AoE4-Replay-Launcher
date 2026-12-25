@@ -27,7 +27,7 @@ class Host:
     """The parts of the panel the tab talks to."""
 
     def __init__(self, root: Path) -> None:
-        self.cfg = SimpleNamespace(project_root=root, documents=root)
+        self.cfg = SimpleNamespace(project_root=root, documents=root, app_id="1")
         self._playing = False
         self.said: list[str] = []
         self.answer = True
@@ -69,7 +69,7 @@ class Camera:
     made: list[Camera] = []
     starts = True  # the match opens in the game at once
 
-    def __init__(self, _log: Path, on_started) -> None:
+    def __init__(self, _log: Path, on_started, _game_runs) -> None:
         self.on_started = on_started
         self.running, self.used = False, False
         Camera.made.append(self)

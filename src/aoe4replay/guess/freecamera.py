@@ -259,12 +259,12 @@ class FreeCameraCloser:
     Create it before the game is launched (the log's earlier content is then
     behind it), :meth:`start` it with the launch and :meth:`stop` it when the
     replay is over. ``on_started`` is called on this object's own thread once the
-    match is on the screen.
+    match is on the screen; ``game_runs`` tells whether the game is open yet.
     """
 
     LOG_POLL = 0.25
-    # s after the launch. A match opens in about 30; should the log ever stop
-    # telling, it counts as started by now.
+    # s after the game opened, which an update can hold up. A match starts within
+    # 30; should the log ever stop telling, it counts as started by now.
     SURELY_STARTED = 90.0
     LOOK_EVERY = 0.4
     LOOK_AGAIN = 0.1     # once something was recognised
@@ -278,10 +278,11 @@ class FreeCameraCloser:
 
     def __init__(
         self, log_path: Path, on_started: Callable[[], None],
-        screen: GameScreen | None = None,
+        game_runs: Callable[[], bool], screen: GameScreen | None = None,
     ) -> None:
         self._tail = gamelog.LogTail(log_path)
         self._on_started = on_started
+        self._game_runs = game_runs
         self._screen = screen
         self._stop = threading.Event()
 
@@ -308,7 +309,7 @@ class FreeCameraCloser:
         return self._set_up(_templates())
 
     def _wait_for_match(self) -> bool:
-        launched = time.monotonic()
+        opened: float | None = None  # when the game was first seen running
         told = False
         ours = False  # the log was rewritten: this is the session just launched
         while not self._stop.wait(self.LOG_POLL):
@@ -320,7 +321,10 @@ class FreeCameraCloser:
             if gamelog._QUIT in news:
                 return False  # it still finishes loading, and says so, before it closes
             started = bool(news)
-            if not told and (started or time.monotonic() > launched + self.SURELY_STARTED):
+            if opened is None and self._game_runs():
+                opened = time.monotonic()
+            surely = opened is not None and time.monotonic() > opened + self.SURELY_STARTED
+            if not told and (started or surely):
                 told = True
                 self._on_started()
             if started:

@@ -154,6 +154,7 @@ class GuessTab:
         closer = freecamera.FreeCameraCloser(
             panel.cfg.documents / gamelog.LOG_NAME,
             lambda: panel.after(0, self._match_started, current),
+            lambda: launch.steam_app_running(panel.cfg.app_id),
         )
         panel._play(path)
         if not panel._playing:

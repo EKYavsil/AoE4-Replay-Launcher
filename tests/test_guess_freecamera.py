@@ -140,7 +140,7 @@ def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def closer(tmp_path: Path, stand_in: Screen, events: list[str]) -> FreeCameraCloser:
     return FreeCameraCloser(
-        tmp_path / "warnings.log", lambda: events.append("started"), stand_in
+        tmp_path / "warnings.log", lambda: events.append("started"), lambda: True, stand_in
     )
 
 
@@ -343,6 +343,18 @@ def test_a_match_the_log_says_nothing_about_counts_as_started_in_the_end(
     assert waiting._wait_for_match() is False
     assert len(started) == 1
     assert started[0] >= 0.05
+
+
+def test_the_wait_for_a_silent_log_begins_when_the_game_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FreeCameraCloser, "SURELY_STARTED", 0.05)
+    events: list[str] = []
+    waiting = closer(tmp_path, Screen(on=True), events)
+    waiting._game_runs = lambda: False  # Steam is still updating it
+    threading.Timer(0.3, waiting.stop).start()
+    assert waiting._wait_for_match() is False
+    assert events == []
 
 
 @pytest.mark.parametrize("at_once", [True, False], ids=["one look", "two looks"])
