@@ -40,6 +40,10 @@ class Host:
     def _ensure_game_install(self) -> bool:
         return True
 
+    def _stop_for_update(self, _message: str, go_on: str) -> bool:
+        self.said.append(f"{go_on}?")
+        return not self.answer
+
     def _info(self, title: str, _message: str) -> None:
         self.said.append(title)
 
@@ -89,6 +93,7 @@ def tab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ui.GuessTab:
 
     monkeypatch.setattr(ui, "threading", SimpleNamespace(Thread=Now))
     monkeypatch.setattr(launch, "installed_game_version", lambda _cfg: 7)
+    monkeypatch.setattr(launch, "game_update_pending", lambda _cfg: False)
     monkeypatch.setattr(service, "_is_current_build", lambda _cfg, path: path.is_file())
     monkeypatch.setattr(freecamera, "FreeCameraCloser", Camera)
     Camera.made = []
@@ -251,6 +256,17 @@ def test_a_game_closed_before_the_match_started_does_not_count(
     monkeypatch.setattr(Camera, "starts", True)
     tab.watch(tab.game.current)
     assert tab.can_guess
+
+
+@pytest.mark.parametrize("goes_on", [True, False])
+def test_no_match_is_picked_while_a_game_update_waits(
+    tab: ui.GuessTab, monkeypatch: pytest.MonkeyPatch, goes_on: bool
+) -> None:
+    monkeypatch.setattr(launch, "game_update_pending", lambda _cfg: True)
+    tab.panel.answer = goes_on
+    tab.new_game()
+    assert tab.panel.said == ["Start anyway?"]
+    assert (tab.game is not None) is goes_on
 
 
 def test_a_wrong_entry_changes_nothing(tab: ui.GuessTab) -> None:

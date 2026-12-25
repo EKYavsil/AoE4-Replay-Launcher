@@ -797,6 +797,21 @@ def _is_current_build(cfg: Config, replay_path: Path) -> bool:
     return replay_version is not None and installed is not None and replay_version == installed
 
 
+def should_update_first(cfg: Config, replay_path: Path) -> bool:
+    """True if Steam has a game update waiting that decides how this replay plays.
+
+    One from the installed version would open on the updated game, and one from
+    a newer version would have that whole version downloaded a second time. An
+    older one plays on its own copy of the game either way.
+    """
+    if not launch.game_update_pending(cfg):
+        return False
+    version, installed = replay.read_version(replay_path), launch.installed_game_version(cfg)
+    if version is None or installed is None or version < installed:
+        return False
+    return version == installed or not replay_build_is_saved_locally(cfg, replay_path)
+
+
 def replay_build_is_saved_locally(cfg: Config, replay_path: Path) -> bool:
     """True if the replay resolves (by exe version, no network) to a build the user
     has *saved* and whose composed dir is present — so it plays offline with no

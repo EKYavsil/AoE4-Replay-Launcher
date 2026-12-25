@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -45,6 +46,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console pop-ups un
 # after we ask Steam to launch it, before giving up. The subsequent wait for it to
 # exit is unbounded — a replay can run a long time.
 _GAME_APPEAR_TIMEOUT = 180
+_UPDATE_REQUIRED = 2  # in the StateFlags of Steam's appmanifest
 # While a replay plays, how often to check that Steam is still there to report its end.
 _STEAM_GONE_CHECK_MS = 30_000
 # Steam writes localconfig.vdf as it shuts down; on some machines the process leaves
@@ -99,6 +101,21 @@ def installed_game_version(cfg: Config) -> int | None:
         return _exe_build_number(exe)
     except OSError:
         return None
+
+
+def game_update_pending(cfg: Config) -> bool:
+    """True if Steam knows of a game update it has not installed yet.
+
+    Steam can put one off for many hours, but installs it before it opens the
+    game. Anything unreadable counts as no update.
+    """
+    manifest = Path(cfg.steam_install).parent.parent / f"appmanifest_{cfg.app_id}.acf"
+    try:
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    flags = re.search(r'"StateFlags"\s+"(\d+)"', text)
+    return flags is not None and bool(int(flags.group(1)) & _UPDATE_REQUIRED)
 
 
 def find_executable(install_dir: Path) -> Path:

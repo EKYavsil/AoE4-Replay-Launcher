@@ -1195,6 +1195,7 @@ class Panel(ctk.CTk):
         self._searching = False
         self._playing = False
         self._closed_hidden = False  # closed by the user, waiting for the game to end
+        self._ignore_update = False  # the user chose to play with a game update waiting
         self._game_running = False  # AoE4 open per the Steam registry -> lock actions
         self._game_open_notice = False  # the red "close the game" line is on screen
         self._game_watcher = None  # event-driven watcher of the Steam "running" value
@@ -9367,6 +9368,18 @@ class Panel(ctk.CTk):
             _log.info("Play stopped: Steam is not ready (%s)", exc)
             self._info("Steam not running", str(exc))
             return
+        update_first = False
+        try:
+            update_first = service.should_update_first(self.cfg, path)
+        except Exception:  # noqa: BLE001 - only decides whether to warn first
+            _log.warning("Could not tell whether a game update is waiting", exc_info=True)
+        if update_first and self._stop_for_update(
+            "Steam has an update for Age of Empires IV waiting and installs it before "
+            "the game opens, so this replay may not play correctly.\n\n"
+            "Update the game in Steam first, then try again.",
+            "Play anyway",
+        ):
+            return
         # An old build installs the persistent Steam wrapper, which needs a one-time
         # Steam restart. Warn the user (the account picker may appear) before it runs.
         restart_warn = False
@@ -9407,6 +9420,20 @@ class Panel(ctk.CTk):
             self._setup_wrapper_then_play(path)
             return
         self._continue_play(path)
+
+    def _stop_for_update(self, message: str, go_on: str) -> bool:
+        """Say that a game update is waiting. False if the user goes on without it,
+        which is then not asked again."""
+        if self._ignore_update:
+            return False
+        _log.info("Steam has a game update waiting")
+        if self._modal(
+            "Game update waiting", message, buttons=[(go_on, "go on"), ("OK", None)]
+        ) is None:
+            return True
+        _log.info("Going on without the game update")
+        self._ignore_update = True
+        return False
 
     def _report_missing_mods(
         self, absent: list, names: dict[str, modnames.ModName]

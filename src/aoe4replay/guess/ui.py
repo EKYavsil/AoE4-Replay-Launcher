@@ -78,6 +78,13 @@ class GuessTab:
             return
         if not panel._ensure_game_install():
             return
+        if launch.game_update_pending(panel.cfg) and panel._stop_for_update(
+            "Steam has an update for Age of Empires IV waiting. Matches picked now may "
+            "not play once it is installed.\n\n"
+            "Update the game in Steam first, then start a new game.",
+            "Start anyway",
+        ):
+            return
         self._drop_files()
         self._token += 1
         self.game = game.Game()
