@@ -50,8 +50,8 @@ def test_only_the_game_data_servers_are_braked() -> None:
     assert ratelimit.host_key(WE) == ratelimit.WORLDSEDGE
     assert ratelimit.host_key(RELIC) == ratelimit.RELIC
     assert ratelimit.host_key("https://x.blob.core.windows.net/a.gz?s=1") == ratelimit.AZURE
-    for other in ("https://raw.githubusercontent.com/x", "https://flagcdn.com/w40/tr.png",
-                  "https://api.github.com/repos/x", "https://evilaoe4world.com/x"):
+    for other in ("https://raw.githubusercontent.com/x", "https://api.github.com/repos/x",
+                  "https://evilaoe4world.com/x"):
         assert ratelimit.host_key(other) is None
     ratelimit.acquire(None)  # unbraked: a no-op
 
@@ -449,7 +449,6 @@ def test_a_name_search_in_one_tab_never_drops_another_tabs_results(monkeypatch) 
     fake = SimpleNamespace(
         _suggest_tokens={},
         after=lambda _ms, fn: fn(),
-        _load_country_flags=lambda _p: False,
         _render_suggestions=lambda players, query, frame, *_a: shown.append(frame.name),
         _show_waiting=lambda *_a: None,
         _forget_names=lambda _frame: None,

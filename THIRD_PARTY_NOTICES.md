@@ -70,6 +70,12 @@ usage guidance. The launcher should make responsible requests, avoid unnecessary
 bulk collection, cache responses where appropriate, and identify itself through
 an application-specific User-Agent.
 
+## Country flags
+
+The country flags shown next to player names come from Flagpedia, which offers
+them as public domain images based on vector files from Wikimedia Commons:
+
+https://flagpedia.net/about
 
 ## restic
 

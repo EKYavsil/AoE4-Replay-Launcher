@@ -12,7 +12,6 @@ import calendar as _calendar
 import contextlib
 import ctypes
 import hashlib
-import io
 import json
 import logging
 import math
@@ -106,7 +105,6 @@ from . import (  # noqa: E402
     launch,
     logexport,
     modnames,
-    nethttp,
     progress,
     ratelimit,
     replay,
@@ -319,6 +317,11 @@ def _metallic_gold_from_mask(mask: Image.Image, *, outline: bool = True) -> Imag
     return result
 
 
+def _country_file(country: str) -> str:
+    """The flag of a two-letter country code, below the assets folder."""
+    return f"countries/{country.strip().lower()}.png"
+
+
 def _lettering_font(size: int):
     """The bold serif of headings drawn as pictures."""
     font_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
@@ -479,6 +482,7 @@ CIV_IMAGES = {
 # without a flag shows its code in a box of the same size.
 CIV_FLAG_SIZE = (42, 26)
 CIV_FLAG_SLOT = 48  # the room a flag gets in a matchup
+COUNTRY_FLAG_SIZE = (24, 18)
 
 LEAGUE_IMAGES = {
     "bronze": "bronze",
@@ -1236,9 +1240,6 @@ class Panel(ctk.CTk):
         self._canvas_hover_photos: dict[tuple[str, tuple[int, int]], tk.PhotoImage] = {}
         self._canvas_disabled_photos: dict[tuple[str, tuple[int, int]], tk.PhotoImage] = {}
         self._canvas_fonts: dict[tuple[str, int, str], ctk.CTkFont] = {}
-        self._country_sources: dict[str, Image.Image] = {}
-        self._country_images: dict[str, ctk.CTkImage] = {}
-        self._country_failures: set[str] = set()
         # Bumped per name search, one count per list (each tab its own): a newer
         # search supersedes an older one in the same tab only. A single shared
         # count let a search in one tab drop another tab's results, leaving that
@@ -5817,45 +5818,7 @@ class Panel(ctk.CTk):
         return self._canvas_photo(f"leagues/{prefix}{division}.png", (26, 39))
 
     def _country_image(self, country: str) -> ctk.CTkImage | None:
-        code = country.strip().lower()
-        if code in self._country_images:
-            return self._country_images[code]
-        source = self._country_sources.get(code)
-        if source is None:
-            return None
-        image = ctk.CTkImage(source, size=(24, 18))
-        self._country_images[code] = image
-        return image
-
-    def _load_country_flags(self, players: list[dict]) -> bool:
-        """Fetch each result's country flag from flagcdn over Happy Eyeballs +
-        keep-alive: one pooled connection serves every flag, so a network with slow
-        or broken IPv6 no longer pays a fresh (and possibly stalled) connect per
-        flag — which was the real cost that made name searches feel slow. Returns
-        True if at least one new flag was loaded (so the caller can refresh)."""
-        codes = {
-            str(player.get("country") or "").strip().lower()
-            for player in players
-            if len(str(player.get("country") or "").strip()) == 2
-        }
-        loaded = False
-        for code in codes:
-            if code in self._country_sources or code in self._country_failures:
-                continue
-            try:
-                status, body = nethttp.get(
-                    f"https://flagcdn.com/w40/{code}.png",
-                    timeout=5,
-                    headers={"User-Agent": "aoe4-replay-launcher"},
-                )
-                if status != 200:
-                    raise OSError(f"flag request failed (HTTP {status})")
-                with Image.open(io.BytesIO(body)) as image:
-                    self._country_sources[code] = image.convert("RGBA").copy()
-                loaded = True
-            except (OSError, ValueError):
-                self._country_failures.add(code)
-        return loaded
+        return self._asset_image(_country_file(country), COUNTRY_FLAG_SIZE)
 
     def _entry(self, parent: ctk.CTkFrame, placeholder: str, width: int) -> IconEntry:
         return IconEntry(
@@ -6801,22 +6764,7 @@ class Panel(ctk.CTk):
         return self._canvas_photo(f"flags/{filename}", CIV_FLAG_SIZE)
 
     def _canvas_country_photo(self, country: str) -> tk.PhotoImage | None:
-        code = country.strip().lower()
-        key = (f"__country__/{code}", (24, 18), False)
-        cached = self._canvas_photos.get(key)
-        if cached is not None:
-            return cached
-        source = self._country_sources.get(code)
-        if source is None:
-            return None
-        try:
-            photo = ImageTk.PhotoImage(
-                source.resize((24, 18), Image.Resampling.LANCZOS), master=self
-            )
-        except (ValueError, tk.TclError):
-            return None
-        self._canvas_photos[key] = photo
-        return photo
+        return self._canvas_photo(_country_file(country), COUNTRY_FLAG_SIZE)
 
     def _canvas_text_width(self, text: str, font=None) -> int:
         selected = font or self.font_normal
@@ -7740,8 +7688,6 @@ class Panel(ctk.CTk):
             self.after(0, fail)
             return
 
-        # Show the list at once; flags are fetched afterwards so a slow flagcdn
-        # can never hold the results back (it used to block the whole render).
         def render() -> None:
             if token is not None and token != self._suggest_tokens.get(id(frame)):
                 return  # superseded — the newer search owns the frame now
@@ -7750,17 +7696,6 @@ class Panel(ctk.CTk):
             )
 
         self.after(0, render)
-
-        # Load flags over Happy Eyeballs + keep-alive, then refresh so they pop in,
-        # unless a newer search has taken over in the meantime. The page on screen
-        # does not wait for the flags of the later ones.
-        def refresh() -> None:
-            if token is None or token == self._suggest_tokens.get(id(frame)):
-                frame.refresh()  # the page and the scroll position stay
-
-        for part in (players[:NAMES_PER_PAGE], players[NAMES_PER_PAGE:]):
-            if self._load_country_flags(part):
-                self.after(0, refresh)
 
     def _render_suggestions(
         self, players, query, frame, status, target_entry, after_pick, on_ready=None, page=1
