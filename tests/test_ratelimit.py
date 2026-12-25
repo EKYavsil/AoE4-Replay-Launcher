@@ -452,6 +452,7 @@ def test_a_name_search_in_one_tab_never_drops_another_tabs_results(monkeypatch) 
         _load_country_flags=lambda _p: False,
         _render_suggestions=lambda players, query, frame, *_a: shown.append(frame.name),
         _show_waiting=lambda *_a: None,
+        _forget_names=lambda _frame: None,
         _suggest_worker=None,  # only handed to the (captured) thread
     )
     tabs = [SimpleNamespace(name=n, winfo_children=lambda: []) for n in ("custom", "profile")]

@@ -219,7 +219,11 @@ def _player_summary(player: dict) -> dict:
     }
 
 
-def search_players(query: str, limit: int = 25, max_pages: int = 4) -> list[dict]:
+_EXACT_PAGES = 10  # of 50: how much of a very common name is fetched
+_FUZZY_PAGES = 4
+
+
+def search_players(query: str) -> list[dict]:
     """Search players by name (case-insensitive exact), most recently active first.
 
     Mirrors the discord search flow: aoe4world's ``exact=true`` is case-sensitive
@@ -232,17 +236,14 @@ def search_players(query: str, limit: int = 25, max_pages: int = 4) -> list[dict
 
     # First request is strict (a failure here is reported to the user); extra
     # pages are best-effort so one flaky page doesn't sink an otherwise-good search.
-    collected = list(_players_of(_get_json(f"{_API}/players/search?query={q}&exact=true",
-                                           strict=True)))
-    page = 1
-    while page <= max_pages:
-        batch = _players_of(_get_json(f"{_API}/players/search?query={q}&page={page}"))
-        if not batch:
-            break
-        collected += batch
-        if len(batch) < 50:  # last page (default per_page)
-            break
-        page += 1
+    collected: list = []
+    for kind, pages in (("&exact=true", _EXACT_PAGES), ("", _FUZZY_PAGES)):
+        for page in range(1, pages + 1):
+            url = f"{_API}/players/search?query={q}{kind}&page={page}"
+            batch = _players_of(_get_json(url, strict=bool(kind) and page == 1))
+            collected += batch
+            if len(batch) < 50:  # last page (default per_page)
+                break
 
     seen: set = set()
     uniq: list[dict] = []
@@ -256,7 +257,7 @@ def search_players(query: str, limit: int = 25, max_pages: int = 4) -> list[dict
             uniq.append(player)
     # most recently active accounts first (ISO timestamps sort chronologically)
     uniq.sort(key=lambda p: p.get("last_game_at") or "", reverse=True)
-    return [_player_summary(p) for p in uniq[:limit]]
+    return [_player_summary(p) for p in uniq]
 
 
 def validate_profile(profile_id: int) -> dict | None:

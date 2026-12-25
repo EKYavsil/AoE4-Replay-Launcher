@@ -182,6 +182,7 @@ DOWNLOAD_ROW_BUTTON_GAP = 9
 # While the divider is dragged, the panes follow once the mouse rests this long.
 SPLIT_SETTLE_MS = 200
 INFO_PARALLEL = 8          # downloaded replays' detail requests at once
+NAMES_PER_PAGE = 25        # players a name search lists at once
 SLOW_ANSWER_MS = 8000      # a search says it is still waiting after this
 INFO_RETRY_SECONDS = 600   # a failed detail request is asked again after this
 MATCH_SERVICE_PARALLEL = 1  # WorldsEdge detail requests at once (it 429s sooner)
@@ -1241,6 +1242,8 @@ class Panel(ctk.CTk):
         # count let a search in one tab drop another tab's results, leaving that
         # tab "Searching…" with Search disabled for good.
         self._suggest_tokens: dict[int, int] = {}
+        # Per list showing names: the page, and what _render_suggestions needs.
+        self._names_shown: dict[int, tuple[int, tuple]] = {}
         self._info_window: ctk.CTkToplevel | None = None
         self._active_tab = "Profile games"
         self._hover_armed_at = 0.0  # no tip may open before this monotonic time
@@ -5773,6 +5776,7 @@ class Panel(ctk.CTk):
         return [child for child in frame.winfo_children() if child is not texture]
 
     def _clear_surface_children(self, frame: tk.Misc) -> None:
+        self._forget_names(frame)
         if isinstance(frame, VirtualListCanvas):
             frame.clear()
             return
@@ -6090,10 +6094,59 @@ class Panel(ctk.CTk):
         )
         self.custom_list.pack(fill="both", expand=True, padx=14, pady=(0, 4))
         self._set_scrollbar_visible(self.custom_list, False)
+        # The custom games fit one page; only a long list of names needs this.
+        self.c_pager, self.c_pager_label = self._page_bar(
+            parent,
+            lambda: self._cg_searching or self._turn_names(self.custom_list, -1),
+            lambda: self._cg_searching or self._turn_names(self.custom_list, 1),
+        )
         theme.add_corner_ornaments(games_shell, bg=theme.PANEL_ALT)
         # The same diamond rule under the search bar as Profile Games and H2H.
         self.c_filter_rule = theme.PanelBottomRule(parent, bg=theme.PANEL_ALT)
         self.c_filter_rule.place(x=38, y=89, relwidth=1, width=-76, height=14)
+
+    def _page_bar(self, parent, on_prev, on_next) -> tuple[ctk.CTkFrame, ctk.CTkLabel]:
+        """Previous, the page number and Next, for ``_set_page_bar`` to show."""
+        bar = ctk.CTkFrame(parent, width=338, height=42, fg_color="transparent")
+        bar.pack_propagate(False)
+
+        def button(face: str, command) -> ctk.CTkButton:
+            return ctk.CTkButton(
+                bar,
+                text="",
+                image=self._asset_image(f"theme/button-{face}-face.png", (104, 30)),
+                width=108,
+                height=42,
+                font=self.font_bold,
+                command=command,
+                **theme.button_style("gold"),
+            )
+
+        button("prev", on_prev).pack(side="left", padx=(0, 6))
+        label = ctk.CTkLabel(
+            bar, text="", text_color=theme.TEXT_SOFT, font=self.font_bold, width=90
+        )
+        label.pack(side="left", padx=4)
+        button("next", on_next).pack(side="left", padx=(6, 0))
+        return bar, label
+
+    @staticmethod
+    def _set_page_bar(surface, bar, label, page: int, has_next: bool) -> None:
+        """Say which page of ``surface`` is shown; the bar itself is only there when
+        there's somewhere to go."""
+        text = f"Page {page}"
+        if label.cget("text") != text:
+            label.configure(text=text)
+        if page > 1 or has_next:
+            # Re-running pack/place for an overlay already on screen caused a
+            # redundant transient geometry pass on every page transition.
+            if not bar.place_info():
+                surface._parent_frame.pack_configure(pady=(0, 39))
+                bar.place(relx=0.5, x=0, rely=1, y=-4, anchor="s")
+                bar.lift()
+        elif bar.place_info():
+            bar.place_forget()
+            surface._parent_frame.pack_configure(pady=(0, 4))
 
     def _build_profile_tab(self, parent: ctk.CTkFrame) -> None:
         self.profile_search_bar = ctk.CTkFrame(
@@ -6173,36 +6226,9 @@ class Panel(ctk.CTk):
         self._set_scrollbar_visible(self.games, False)
         # Page navigation (replaces "Load more"): only one page of cards is on screen
         # at a time, so the widget/handle count stays bounded no matter how deep you go.
-        self.pager = ctk.CTkFrame(
-            parent, width=338, height=42, fg_color="transparent"
+        self.pager, self.pager_label = self._page_bar(
+            parent, self.on_prev_page, self.on_next_page
         )
-        self.pager.pack_propagate(False)
-        self.pager_prev = ctk.CTkButton(
-            self.pager,
-            text="",
-            image=self._asset_image("theme/button-prev-face.png", (104, 30)),
-            width=108,
-            height=42,
-            font=self.font_bold,
-            command=self.on_prev_page,
-            **theme.button_style("gold"),
-        )
-        self.pager_prev.pack(side="left", padx=(0, 6))
-        self.pager_label = ctk.CTkLabel(
-            self.pager, text="", text_color=theme.TEXT_SOFT, font=self.font_bold, width=90
-        )
-        self.pager_label.pack(side="left", padx=4)
-        self.pager_next = ctk.CTkButton(
-            self.pager,
-            text="",
-            image=self._asset_image("theme/button-next-face.png", (104, 30)),
-            width=108,
-            height=42,
-            font=self.font_bold,
-            command=self.on_next_page,
-            **theme.button_style("gold"),
-        )
-        self.pager_next.pack(side="left", padx=(6, 0))
         theme.add_corner_ornaments(games_shell, bg=theme.PANEL_ALT)
         self.p_filter_rule = theme.PanelBottomRule(parent, bg=theme.PANEL_ALT)
         self.p_filter_rule.place(x=38, y=89, relwidth=1, width=-76, height=14)
@@ -6291,36 +6317,9 @@ class Panel(ctk.CTk):
         self._set_scrollbar_visible(self.matches, False)
         # Page navigation for head-to-head, mirroring the profile tab: one page of
         # cards on screen at a time keeps the widget/handle count bounded.
-        self.h_pager = ctk.CTkFrame(
-            parent, width=338, height=42, fg_color="transparent"
+        self.h_pager, self.h_pager_label = self._page_bar(
+            parent, self.on_h2h_prev_page, self.on_h2h_next_page
         )
-        self.h_pager.pack_propagate(False)
-        self.h_pager_prev = ctk.CTkButton(
-            self.h_pager,
-            text="",
-            image=self._asset_image("theme/button-prev-face.png", (104, 30)),
-            width=108,
-            height=42,
-            font=self.font_bold,
-            command=self.on_h2h_prev_page,
-            **theme.button_style("gold"),
-        )
-        self.h_pager_prev.pack(side="left", padx=(0, 6))
-        self.h_pager_label = ctk.CTkLabel(
-            self.h_pager, text="", text_color=theme.TEXT_SOFT, font=self.font_bold, width=90
-        )
-        self.h_pager_label.pack(side="left", padx=4)
-        self.h_pager_next = ctk.CTkButton(
-            self.h_pager,
-            text="",
-            image=self._asset_image("theme/button-next-face.png", (104, 30)),
-            width=108,
-            height=42,
-            font=self.font_bold,
-            command=self.on_h2h_next_page,
-            **theme.button_style("gold"),
-        )
-        self.h_pager_next.pack(side="left", padx=(6, 0))
         theme.add_corner_ornaments(matches_shell, bg=theme.PANEL_ALT)
         self.h_filter_rule = theme.PanelBottomRule(parent, bg=theme.PANEL_ALT)
         self.h_filter_rule.place(x=38, y=89, relwidth=1, width=-76, height=14)
@@ -7604,6 +7603,7 @@ class Panel(ctk.CTk):
         ``on_ready`` (if given) fires once fetching stops — the list is shown, or
         the search ended with an error / no results — so the Search button can be
         re-enabled without leaving a window for an overlapping search."""
+        self._forget_names(frame)
         if isinstance(frame, VirtualListCanvas):
             frame.clear()
         else:
@@ -7747,21 +7747,20 @@ class Panel(ctk.CTk):
         self.after(0, render)
 
         # Load flags over Happy Eyeballs + keep-alive, then refresh so they pop in,
-        # unless a newer search has taken over in the meantime.
-        if self._load_country_flags(players):
+        # unless a newer search has taken over in the meantime. The page on screen
+        # does not wait for the flags of the later ones.
+        def refresh() -> None:
+            if token is None or token == self._suggest_tokens.get(id(frame)):
+                frame.refresh()  # the page and the scroll position stay
 
-            def refresh() -> None:
-                if token is not None and token != self._suggest_tokens.get(id(frame)):
-                    return
-                self._render_suggestions(
-                    players, query, frame, status, target_entry, after_pick, None
-                )
-
-            self.after(0, refresh)
+        for part in (players[:NAMES_PER_PAGE], players[NAMES_PER_PAGE:]):
+            if self._load_country_flags(part):
+                self.after(0, refresh)
 
     def _render_suggestions(
-        self, players, query, frame, status, target_entry, after_pick, on_ready=None
+        self, players, query, frame, status, target_entry, after_pick, on_ready=None, page=1
     ) -> None:
+        shown = players[(page - 1) * NAMES_PER_PAGE : page * NAMES_PER_PAGE]
         if isinstance(frame, VirtualListCanvas):
             frame.clear()
         else:
@@ -7773,12 +7772,19 @@ class Panel(ctk.CTk):
         if not players:
             status.configure(text=f"No profile named '{query}'.")
             return
-        status.configure(text=f"{len(players)} match(es) for '{query}' - pick one")
+        who = "1 player" if len(players) == 1 else f"{len(players)} players"
+        status.configure(text=f"{who} named '{query}' - pick one")
+        self._names_shown[id(frame)] = (
+            page, (players, query, frame, status, target_entry, after_pick)
+        )
+        self._set_page_bar(
+            frame, *self._names_bar(frame), page, page * NAMES_PER_PAGE < len(players)
+        )
         if isinstance(frame, VirtualListCanvas):
             frame._suggest_target_entry = target_entry
             frame._suggest_after_pick = after_pick
             prepared = []
-            for player in players:
+            for player in shown:
                 item = dict(player)
                 item["_canvas_key"] = ("suggestion", int(player["profile_id"]))
                 prepared.append(item)
@@ -7787,9 +7793,9 @@ class Panel(ctk.CTk):
                 renderer=self._draw_suggestion_row,
                 row_height=70,
             )
-            self._set_scrollbar_visible(frame, len(players) > 5)
+            self._set_scrollbar_visible(frame, len(shown) > 5)
             return
-        for player in players:
+        for player in shown:
             rank = player["rank"] if player["rank"] != "unranked" else "-"
             rnum = f" #{player['rank_num']}" if player["rank_num"] else ""
             viewport = getattr(frame, "_parent_canvas", None)
@@ -7857,11 +7863,35 @@ class Panel(ctk.CTk):
                 text_color=MUTED,
                 font=self.font_meta,
             ).pack(side="left", padx=(7, 0))
-        self._set_scrollbar_visible(frame, len(players) > 5)
+        self._set_scrollbar_visible(frame, len(shown) > 5)
+
+    def _names_bar(self, frame) -> tuple[ctk.CTkFrame, ctk.CTkLabel]:
+        """The page bar below ``frame``; names share it with the matches."""
+        if frame is self.games:
+            return self.pager, self.pager_label
+        if frame is self.matches:
+            return self.h_pager, self.h_pager_label
+        return self.c_pager, self.c_pager_label
+
+    def _turn_names(self, frame, step: int) -> bool:
+        """Turn the page of the names listed in ``frame``. False if it lists none,
+        so the bar's buttons are for the matches there."""
+        if id(frame) not in self._names_shown:
+            return False
+        page, search = self._names_shown[id(frame)]
+        if 0 <= (page + step - 1) * NAMES_PER_PAGE < len(search[0]):
+            self._render_suggestions(*search, page=page + step)
+        return True
+
+    def _forget_names(self, frame) -> None:
+        """``frame`` stops listing names, and their page bar goes with them."""
+        if self._names_shown.pop(id(frame), None) is not None:
+            self._set_page_bar(frame, *self._names_bar(frame), 1, False)
 
     def _pick_suggestion(self, profile_id, frame, target_entry, after_pick) -> None:
         target_entry.delete(0, "end")
         target_entry.insert(0, str(profile_id))
+        self._forget_names(frame)
         if isinstance(frame, VirtualListCanvas):
             frame.clear()
         else:
@@ -8057,13 +8087,17 @@ class Panel(ctk.CTk):
         self._h2h_worker(id1, id2, start_page)
 
     def on_h2h_prev_page(self) -> None:
-        if self._searching or self._h2h_ids is None or self._h2h_page <= self._h2h_start_page:
+        if self._searching or self._turn_names(self.matches, -1):
+            return
+        if self._h2h_ids is None or self._h2h_page <= self._h2h_start_page:
             return
         self._lock_h2h_pager()  # lock now, before any await -> no rapid double-fire
         self._h2h_go_to_page(self._h2h_page - 1)
 
     def on_h2h_next_page(self) -> None:
-        if self._searching or self._h2h_ids is None:
+        if self._searching or self._turn_names(self.matches, 1):
+            return
+        if self._h2h_ids is None:
             return
         _, raw_count = self._h2h_page_cache.get(self._h2h_page, ([], 0))
         if raw_count < 50:  # last page -> nothing more to load
@@ -8137,21 +8171,11 @@ class Panel(ctk.CTk):
         self._h2h_update_pager(page, raw_count)
 
     def _h2h_update_pager(self, page: int, raw_count: int) -> None:
-        has_prev = page > self._h2h_start_page
-        has_next = raw_count >= 50  # a full page means more remain
-        page_text = f"Page {page - self._h2h_start_page + 1}"
-        if self.h_pager_label.cget("text") != page_text:
-            self.h_pager_label.configure(text=page_text)
-        if has_prev or has_next:
-            # Re-running pack/place for an overlay already on screen caused a
-            # redundant transient geometry pass on every page transition.
-            if not self.h_pager.place_info():
-                self.matches._parent_frame.pack_configure(pady=(0, 39))
-                self.h_pager.place(relx=0.5, x=0, rely=1, y=-4, anchor="s")
-                self.h_pager.lift()
-        elif self.h_pager.place_info():
-            self.h_pager.place_forget()
-            self.matches._parent_frame.pack_configure(pady=(0, 4))
+        self._set_page_bar(
+            self.matches, self.h_pager, self.h_pager_label,
+            page - self._h2h_start_page + 1,
+            raw_count >= 50,  # a full page means more remain
+        )
 
     # ---- date-range filter (calendar) -------------------------------------
 
@@ -8424,6 +8448,7 @@ class Panel(ctk.CTk):
         self._set_custom_busy(False)
         self.c_refresh_btn.pack(side="right", padx=(10, 2), pady=1)
         self._hide_roster_tip()  # the previous rows are about to be destroyed
+        self._forget_names(self.custom_list)
         for row in rows:
             row["_canvas_key"] = ("game", int(row.get("game_id") or 0))
         self.custom_list.set_items(rows, renderer=self._draw_game_row, row_height=64)
@@ -8498,13 +8523,17 @@ class Panel(ctk.CTk):
         self._profile_worker(pid, start_page)
 
     def on_prev_page(self) -> None:
-        if self._pg_searching or self._pg_profile is None or self._pg_page <= self._pg_start_page:
+        if self._pg_searching or self._turn_names(self.games, -1):
+            return
+        if self._pg_profile is None or self._pg_page <= self._pg_start_page:
             return
         self._lock_profile_pager()  # lock now, before any await -> no rapid double-fire
         self._go_to_page(self._pg_page - 1)
 
     def on_next_page(self) -> None:
-        if self._pg_searching or self._pg_profile is None:
+        if self._pg_searching or self._turn_names(self.games, 1):
+            return
+        if self._pg_profile is None:
             return
         _, raw_count = self._pg_page_cache.get(self._pg_page, ([], 0))
         if raw_count < 50:  # last page -> nothing more to load
@@ -8588,19 +8617,11 @@ class Panel(ctk.CTk):
         self._update_pager(page, raw_count)
 
     def _update_pager(self, page: int, raw_count: int) -> None:
-        has_prev = page > self._pg_start_page
-        has_next = raw_count >= 50  # a full page means more remain
-        page_text = f"Page {page - self._pg_start_page + 1}"
-        if self.pager_label.cget("text") != page_text:
-            self.pager_label.configure(text=page_text)
-        if has_prev or has_next:  # only show the bar when there's somewhere to go
-            if not self.pager.place_info():
-                self.games._parent_frame.pack_configure(pady=(0, 39))
-                self.pager.place(relx=0.5, x=0, rely=1, y=-4, anchor="s")
-                self.pager.lift()
-        elif self.pager.place_info():
-            self.pager.place_forget()
-            self.games._parent_frame.pack_configure(pady=(0, 4))
+        self._set_page_bar(
+            self.games, self.pager, self.pager_label,
+            page - self._pg_start_page + 1,
+            raw_count >= 50,  # a full page means more remain
+        )
 
     # ---- download ---------------------------------------------------------
 
