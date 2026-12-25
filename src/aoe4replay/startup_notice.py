@@ -24,7 +24,7 @@ _log = logging.getLogger(__name__)
 # The "Don't show again" choice.
 SETTINGS_FILE = "guess-the-elo-notice.json"
 POSTER = Path(__file__).with_name("assets") / "startup-notice.webp"
-_POSTER_WIDTH = 760
+_POSTER_WIDTH = 900
 # The window's own close button dismisses it, so there is no Close here.
 _CHOICES = [("Don't show again", "hide"), ("Play now", True)]
 
@@ -66,8 +66,8 @@ def poster_dialog(panel: Panel) -> object:
         _log.warning("The start-up poster could not be read", exc_info=True)
         return panel._modal(
             TAB_NAME,
-            "Watch a replay without names, then guess the player's Elo.\n\n"
-            "The closer your guess, the more points you score.",
+            "Watch 3 random replays. Guess the target player's MMR in each.\n\n"
+            "Can you score 15,000 points?",
             buttons=_CHOICES,
         )
 
