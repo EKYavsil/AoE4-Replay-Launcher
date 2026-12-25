@@ -18,7 +18,7 @@ import random
 import statistics
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .. import aoe4world, replay, replaymods
@@ -129,6 +129,15 @@ def suitable(game: dict, version: int) -> tuple[Side, Side] | None:
     weakest = min(side.mmr for side in sides)
     allowed = _MAX_GAP_TOP if strongest >= _TOP_FROM else _MAX_GAP
     return sides if weakest >= MIN_MMR and strongest - weakest <= allowed else None
+
+
+def _rating_now(profile_id: int) -> int | None:
+    """The player's ladder rating today. Matches from before their placement in
+    the season come without one. None while they still have no league."""
+    data = aoe4world._get_json(f"{aoe4world._API}/players/{profile_id}")
+    modes = data.get("modes") if isinstance(data, dict) else None
+    solo = modes.get(_LADDER) if isinstance(modes, dict) else None
+    return _whole(solo.get("rating")) if isinstance(solo, dict) else None
 
 
 def tolerance(level: float) -> float:
@@ -292,6 +301,8 @@ class Picker:
         finally:
             with contextlib.suppress(OSError):
                 original.unlink(missing_ok=True)
+        if target.rating is None:
+            target = replace(target, rating=_rating_now(target.profile_id))
         path = self._folder / f"match-{uuid.uuid4().hex[:8]}.rec"
         path.write_bytes(copy)
         return Match(

@@ -72,6 +72,8 @@ class World:
         self.replay = make([entry(*ONE), entry(*TWO)], [tick(8)])
         self.spread = spread
         self.patch = VERSION
+        self.rating: int | None = 900  # in the matches
+        self.profile: object = None    # what a player's own page says
         monkeypatch.setattr(aoe4world, "_get_json", self.page)
         monkeypatch.setattr(aoe4world, "player_games", self.games)
         monkeypatch.setattr(aoe4world, "download_replay", self.download)
@@ -79,6 +81,8 @@ class World:
 
     def page(self, url: str, strict: bool = False) -> dict:
         self.requests += 1
+        if "/players/" in url:
+            return self.profile
         number = int(url.rsplit("=", 1)[1])
         first = (number - 1) * PER_PAGE
         ids = range(first, first + PER_PAGE) if number <= PAGES else ()
@@ -93,6 +97,8 @@ class World:
         for index in range(10):
             mmr = max(100, round(usual + rng.uniform(-60, 60)))
             found.append(game(player * 100 + index, mmr, mmr + 10, patch=self.patch))
+            for team in found[-1]["teams"]:
+                team[0]["player"]["rating"] = self.rating
         return found, 10
 
     def download(self, game_id: int, _players: list[int], dest: Path) -> bool:
@@ -112,6 +118,22 @@ def test_a_pick_is_downloaded_hidden_and_described(monkeypatch, tmp_path: Path) 
     assert match.map == "Glade"
     assert ONE[0].encode("utf-16-le") not in match.path.read_bytes()
     assert list(tmp_path.iterdir()) == [match.path]  # the named original is gone
+
+
+@pytest.mark.parametrize(("in_match", "profile", "rating"), [
+    (900, {"modes": {"rm_solo": {"rating": 1300}}}, 900),
+    (None, {"modes": {"rm_solo": {"rating": 1300}}}, 1300),
+    (None, {"modes": {"rm_solo": {"rating": None}}}, None),
+    (None, {"modes": {}}, None),
+    (None, None, None),  # no answer
+])
+def test_a_match_without_a_rating_takes_the_players_present_one(
+    monkeypatch, tmp_path: Path, in_match, profile, rating
+) -> None:
+    world = World(monkeypatch)
+    world.rating, world.profile = in_match, profile
+    match = picker.Picker(tmp_path, lambda: (), random.Random(1)).pick(VERSION)
+    assert match.target.rating == rating
 
 
 def test_target_is_the_first_player_in_the_replay_not_in_the_listing(
