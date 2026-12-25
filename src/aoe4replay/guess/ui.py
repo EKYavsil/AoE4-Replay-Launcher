@@ -72,8 +72,8 @@ class GuessTab:
         if not self.can_start:
             return
         if self.guessing and not panel._confirm(
-            "New game", "Leave this game and start a new one? Its score won't count.",
-            ok="New game",
+            "New Game", "Leave this game and start a new one? Its score won't count.",
+            ok="New Game",
         ):
             return
         if not panel._ensure_game_install():
@@ -95,7 +95,7 @@ class GuessTab:
     def guess(self) -> None:
         current = self.game.current if self.game is not None else None
         if current is None:
-            self.panel._info(TAB_NAME, "Press New game first.")
+            self.panel._info(TAB_NAME, "Press New Game first.")
             return
         if current.state != game.READY:
             self.panel._info(TAB_NAME, "The match is not ready yet.")

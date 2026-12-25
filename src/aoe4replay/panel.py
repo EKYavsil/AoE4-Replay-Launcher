@@ -319,6 +319,15 @@ def _metallic_gold_from_mask(mask: Image.Image, *, outline: bool = True) -> Imag
     return result
 
 
+def _lettering_font(size: int):
+    """The bold serif of headings drawn as pictures."""
+    font_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    for name in ("palab.ttf", "georgiab.ttf"):
+        with contextlib.suppress(OSError):
+            return ImageFont.truetype(str(font_dir / name), size)
+    return ImageFont.load_default()
+
+
 def _gold_text_raster(
     text: str,
     font_size: int,
@@ -328,14 +337,7 @@ def _gold_text_raster(
     """Render crisp transparent Palatino lettering with the shared gold finish."""
 
     scale = 4
-    font_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    try:
-        font = ImageFont.truetype(str(font_dir / "palab.ttf"), font_size * scale)
-    except OSError:
-        try:
-            font = ImageFont.truetype(str(font_dir / "georgiab.ttf"), font_size * scale)
-        except OSError:
-            font = ImageFont.load_default()
+    font = _lettering_font(font_size * scale)
     probe = Image.new("L", (1, 1))
     draw = ImageDraw.Draw(probe)
     spacing = max(scale, round(font_size * scale * 0.10))
@@ -3105,7 +3107,6 @@ class Panel(ctk.CTk):
             self.custom_tab,
             self.h2h_tab,
             self.saved_tab,
-            self.guess_tab,
         ):
             self._texture_frame(textured_tab)
         self._build_profile_tab(self.profile_tab)

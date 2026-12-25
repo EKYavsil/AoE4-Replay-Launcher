@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image, ImageFilter
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from aoe4replay import panel
 from aoe4replay.guess import TAB_NAME, board, game
@@ -81,3 +81,29 @@ def test_thickened_lettering_is_what_a_maximum_filter_gives(radius: int) -> None
     mask.paste(Image.effect_noise((50, 30), 90), (20, 20))
     expected = mask.filter(ImageFilter.MaxFilter(radius * 2 + 1))
     assert panel._thickened(mask, radius).tobytes() == expected.tobytes()
+
+
+def test_every_picture_of_the_tab_is_there() -> None:
+    for name in ("map-1.jpg", "map-2.jpg", "map-3.jpg", "swords.png", "score.png"):
+        with Image.open(panel.ASSET_DIR / "guess" / name) as opened:
+            opened.load()
+
+
+@pytest.mark.parametrize("kind", ["locked", "waiting", "current", "open"])
+@pytest.mark.parametrize("size", [(362, 307), (517, 477), (1207, 1441), (1251, 301)])
+def test_a_card_has_the_same_frame_on_every_side(kind: str, size: tuple[int, int]) -> None:
+    image = board._card_image(None, size, size[1] / 477, kind)
+    assert image.size == size
+    outline = image.getchannel("A")
+    assert outline.getpixel((0, 0)) == 0  # stepped in at the corners
+    assert outline.getpixel((size[0] // 2, size[1] // 2)) == 255
+    for turned in (ImageOps.mirror(outline), ImageOps.flip(outline)):
+        assert ImageChops.difference(outline, turned).getbbox() is None
+
+
+def test_the_frame_lines_are_whole_on_both_sides() -> None:
+    lines, _shape = board._fret((517, 477), 1.0, "#ffffff", 2, False)
+    seen = lines.getchannel("A")
+    for x in (100, 400):
+        assert [seen.getpixel((x, y)) for y in (0, 1, 2)] == [255, 255, 0]
+        assert [seen.getpixel((x, 476 - y)) for y in (0, 1, 2)] == [255, 255, 0]
