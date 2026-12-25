@@ -722,13 +722,15 @@ class Board:
             canvas.create_image(width / 2, middle, image=title, tags="strip")
         if notice is not None:
             return
-        score = playing.score if playing is not None else 0
+        record = self.tab.record
+        score = f"{playing.score:,}" if playing is not None else "-"
+        best = f"{record.best:,}" if record.games else "-"
         for x, name, icon, value, colour in (
             (width - 250, "SCORE", "score", score, theme.TEXT),
-            (width - 80, "BEST", "best-score", self.tab.record.best, theme.GOLD_BRIGHT),
+            (width - 80, "BEST", "best-score", best, theme.GOLD_BRIGHT),
         ):
             photo = self._asset(f"guess/{icon}.png", (42, 42))
             if photo is not None:
                 canvas.create_image(x - 68, middle, image=photo, tags="strip")
             write(x, middle - 14, name, 13, theme.MUTED, "center")
-            write(x, middle + 11, f"{value:,}", 25, colour, "center")
+            write(x, middle + 11, value, 25, colour, "center")
