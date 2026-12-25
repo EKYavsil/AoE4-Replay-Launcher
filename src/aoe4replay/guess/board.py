@@ -520,12 +520,10 @@ class Board:
         level = game.rank_level(match.target.rating)
         if level is not None:
             self._image(box[2] - 43 * scale, top + 48 * scale, self._league(level, 46 * scale))
-        if not self.tab.game.finished:  # its replay is deleted with the end of the game
-            self._press_button(
-                ("play", shown.number), box[0] + 43 * scale, top + 40 * scale, (46, 40), "▶",
-                "green", None if panel._replay_actions_locked() else lambda: self.tab.watch(shown),
-                17,
-            )
+        self._press_button(
+            ("play", shown.number), box[0] + 43 * scale, top + 40 * scale, (46, 40), "▶",
+            "green", None if panel._replay_actions_locked() else lambda: self.tab.watch(shown), 17,
+        )
         size = max(_SMALLEST_TEXT, round(28 * scale))
         font = panel._canvas_player_font(match.target.name, size)
         self._write(

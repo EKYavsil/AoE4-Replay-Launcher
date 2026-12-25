@@ -161,29 +161,39 @@ def test_a_guess_can_be_locked_in_once_the_match_was_watched(tab: ui.GuessTab) -
     assert (tab.guessing, tab.can_guess) == (True, False)
 
 
-def test_the_replays_are_deleted_when_the_game_ends(tab: ui.GuessTab) -> None:
+def test_every_match_can_be_watched_until_the_next_game(tab: ui.GuessTab) -> None:
     tab.new_game()
-    paths = [r.match.path for r in tab.game.rounds]
-    play_and_guess(tab, "1000")
-    play_and_guess(tab, "1000")
+    finished = tab.game
+    paths = [r.match.path for r in finished.rounds]
+    for _ in paths:
+        play_and_guess(tab, "1000")
+    assert finished.finished
+    before = (tab.record.games, tab.record.best, list(tab.record.seen))
+    tab.panel.played.clear()
+    for played in finished.rounds:
+        tab.watch(played)
+        tab.panel._playing = False
+        tab.playback_finished()
+    assert tab.panel.played == paths
+    assert (tab.record.games, tab.record.best, list(tab.record.seen)) == before
     assert all(path.exists() for path in paths)
-    play_and_guess(tab, "1000")
-    assert not any(path.exists() for path in paths)
-
-
-def test_a_last_guess_during_the_replay_deletes_them_once_it_is_over(tab: ui.GuessTab) -> None:
     tab.new_game()
-    paths = [r.match.path for r in tab.game.rounds]
+    assert not any(path.exists() for path in paths)
+    assert all(r.match.path.exists() for r in tab.game.rounds)
+
+
+def test_the_last_guess_can_be_made_during_the_replay(tab: ui.GuessTab) -> None:
+    tab.new_game()
     play_and_guess(tab, "1000")
     play_and_guess(tab, "1000")
     tab.watch(tab.game.current)
     tab.entry.text = "1000"
     tab.guess()
     assert tab.game.finished
-    assert paths[2].exists()
     tab.panel._playing = False
     tab.playback_finished()
-    assert not any(path.exists() for path in paths)
+    assert tab.can_start
+    assert all(r.match.path.exists() for r in tab.game.rounds)
 
 
 def test_closing_the_launcher_deletes_an_unfinished_games_replays(tab: ui.GuessTab) -> None:

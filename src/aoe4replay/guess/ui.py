@@ -121,8 +121,6 @@ class GuessTab:
         self.new_best = best and not first
         _log.info("Guessing game finished: %d points%s", score, ", a new best" if best else "")
         self._show()
-        if not self.panel._playing:  # else once the replay is over
-            self._drop_files()
 
     def watch(self, current: game.Round) -> None:
         panel = self.panel
@@ -165,8 +163,6 @@ class GuessTab:
         if self._closer is not None:
             self._closer.stop()
             self._closer = None
-        if self.game is not None and self.game.finished:
-            self._drop_files()
 
     def close(self) -> None:
         """The launcher is closing: leave no replay behind."""
@@ -232,6 +228,7 @@ class GuessTab:
             match.path.unlink(missing_ok=True)
 
     def _drop_files(self) -> None:
+        """Delete this game's replays: they can be watched until the next one."""
         for old in self.game.rounds if self.game is not None else ():
             if old.match is not None:
                 self._remove(old.match)
