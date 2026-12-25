@@ -1,10 +1,9 @@
-"""Finding the Free Camera toggle and turning it off."""
+"""Setting the replay up: Free Camera off and one step faster."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from itertools import chain, count, repeat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -46,6 +45,8 @@ def test_the_toggle_is_found_at_any_size(width, height, interface, on) -> None:
     assert found.on is on
     assert abs(found.x - (width - 80 * scale)) < 12 * scale
     assert abs(found.y - 133 * scale) < 12 * scale
+    assert abs(found.plus[0] - (width - 57 * scale)) < 12 * scale
+    assert abs(found.plus[1] - 426 * scale) < 20 * scale
 
 
 @pytest.mark.parametrize("picture", [
@@ -55,16 +56,19 @@ def test_nothing_is_found_where_there_is_no_toggle(picture: Image.Image) -> None
     assert find_toggle(picture, TEMPLATES) is None
 
 
+TOGGLE, PLUS = (100 + 1880, 50 + 66), (100 + 1892, 50 + 212)  # on the screen
+
+
 class Screen:
     """A stand-in for the game's window."""
 
     def __init__(self, on: bool | None = True, reacts: bool = True) -> None:
         self.on = on
+        self.speed = 1
         self.reacts = reacts
         self.front = True
         self.held = False
-        self.pointers: Iterator[int] = repeat(0)
-        self.spoiled = 0  # clicks the viewer's mouse gets in the way of
+        self.spoiled = 0  # clicks the viewer gets in the way of
         self.clicks: list[tuple[int, int]] = []
 
     def use_real_pixels(self) -> None: ...
@@ -73,39 +77,34 @@ class Screen:
         return 7 if self.front else None
 
     def picture(self, _window: int) -> tuple[Image.Image, int, int]:
-        return screen(1920, 1080, self.on), 100, 50
+        shown = Image.new("RGB", (1920, 1080))
+        shown.info.update(on=self.on)
+        return shown, 100, 50
 
     def busy(self) -> bool:
         return self.held
 
-    def pointer(self) -> tuple[int, int]:
-        return next(self.pointers), 0
-
-    def click(self, x: int, y: int) -> bool:
+    def click(self, spots: list[tuple[int, int]]) -> int:
         if self.spoiled:
             self.spoiled -= 1
-            return False
-        self.clicks.append((x, y))
+            return 0
+        self.clicks += spots
         if self.reacts:
-            self.on = not self.on
-        return True
+            self.on = self.on is not (TOGGLE in spots)
+            self.speed *= 2 if PLUS in spots else 1
+        return len(spots)
 
 
 @pytest.fixture(autouse=True)
 def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in (("LOG_POLL", 0.01), ("LOOK_EVERY", 0.001), ("LOOK_FOR", 0.6),
-                        ("STILL_FOR", 0.006), ("AFTER_CLICK", 0.001)):
+                        ("LOOK_AGAIN", 0.001), ("AFTER_CLICK", 0.001)):
         monkeypatch.setattr(FreeCameraCloser, name, value)
 
+    # The real search is tested above; here only what is done with its answer.
     def quick_find(picture: Image.Image, _templates: object) -> freecamera.Toggle | None:
-        # The real search is tested above; here only what is done with its answer.
-        spot = picture.crop((1851, 50, 1909, 84)).resize(freecamera._SAMPLE)
-        for on, template in TEMPLATES.items():
-            if freecamera.ImageStat.Stat(
-                freecamera.ImageChops.difference(spot, template)
-            ).mean[0] < 25:
-                return freecamera.Toggle(on, 1880, 66, 1.0)
-        return None
+        on = picture.info["on"]
+        return None if on is None else freecamera.Toggle(on, 1880, 66, 1.0, 0.5)
 
     monkeypatch.setattr(freecamera, "find_toggle", quick_find)
 
@@ -114,79 +113,100 @@ def closer(tmp_path: Path, stand_in: Screen, results: list[str]) -> FreeCameraCl
     return FreeCameraCloser(tmp_path / "warnings.log", results.append, stand_in)
 
 
+def set_up(tmp_path: Path, stand_in: Screen) -> str:
+    return closer(tmp_path, stand_in, [])._set_up(TEMPLATES)
+
+
 @pytest.mark.parametrize(("stand_in", "result", "clicks"), [
-    (Screen(on=True), CLOSED, 1),
-    (Screen(on=False), ALREADY_OFF, 0),
-    (Screen(on=None), NOT_FOUND, 0),
-    (Screen(on=True, reacts=False), STILL_ON, FreeCameraCloser.MAX_CLICKS),
-], ids=["on", "off", "none", "stuck"])
-def test_it_is_clicked_only_when_it_is_on(tmp_path, stand_in, result, clicks) -> None:
-    assert closer(tmp_path, stand_in, [])._turn_off(TEMPLATES) == result
-    assert len(stand_in.clicks) == clicks
-    if clicks:
-        assert stand_in.clicks[0] == (100 + 1880, 50 + 66)  # on the screen, not in the window
+    (Screen(on=True), CLOSED, [TOGGLE, PLUS]),
+    (Screen(on=False), ALREADY_OFF, [PLUS]),
+    (Screen(on=None), NOT_FOUND, []),
+], ids=["on", "off", "none"])
+def test_the_camera_is_closed_and_the_speed_raised_once(
+    tmp_path, stand_in, result, clicks
+) -> None:
+    assert set_up(tmp_path, stand_in) == result
+    assert stand_in.clicks == clicks
+    assert stand_in.speed == (2 if clicks else 1)
+
+
+def test_a_toggle_that_does_not_react_is_given_up(tmp_path: Path) -> None:
+    stand_in = Screen(reacts=False)
+    assert set_up(tmp_path, stand_in) == STILL_ON
+    assert stand_in.clicks.count(TOGGLE) == FreeCameraCloser.MAX_CLICKS
+    assert stand_in.clicks.count(PLUS) == 1  # a second press could be one too many
+
+
+@pytest.mark.parametrize(("on", "result", "clicks"), [
+    (True, CLOSED, [TOGGLE]), (False, ALREADY_OFF, []),
+])
+def test_later_in_the_match_the_speed_is_left_alone(
+    tmp_path, monkeypatch, on, result, clicks
+) -> None:
+    monkeypatch.setattr(FreeCameraCloser, "FASTER_WITHIN", 0.0)
+    stand_in = Screen(on=on)
+    assert set_up(tmp_path, stand_in) == result
+    assert stand_in.clicks == clicks
 
 
 @pytest.mark.parametrize(("change", "result"), [
-    ({"front": False}, NOT_FOUND),
-    ({"held": True}, STILL_ON),
-    ({"pointers": count()}, STILL_ON),
-], ids=["behind", "held", "moving"])
+    ({"front": False}, NOT_FOUND), ({"held": True}, STILL_ON),
+], ids=["behind", "held"])
 def test_no_click_while_the_viewer_is_busy(tmp_path, change, result) -> None:
     stand_in = Screen(on=True)
     vars(stand_in).update(change)
-    assert closer(tmp_path, stand_in, [])._turn_off(TEMPLATES) == result
+    assert set_up(tmp_path, stand_in) == result
     assert stand_in.clicks == []
 
 
-def test_the_click_waits_until_the_mouse_rests(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(FreeCameraCloser, "LOOK_FOR", 20.0)  # ends as soon as it is off
-    stand_in = Screen(on=True)
-    stand_in.pointers = chain(range(20), repeat(20))
-    assert closer(tmp_path, stand_in, [])._turn_off(TEMPLATES) == CLOSED
-    assert len(stand_in.clicks) == 1
-    assert next(stand_in.pointers) == 20
-
-
-def test_clicks_the_viewer_got_in_the_way_of_are_tried_again(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(FreeCameraCloser, "LOOK_FOR", 20.0)  # ends as soon as it is off
+def test_clicks_the_viewer_got_in_the_way_of_are_tried_again(tmp_path: Path) -> None:
     stand_in = Screen(on=True)
     stand_in.spoiled = FreeCameraCloser.MAX_CLICKS + 1  # they don't use up the clicks
-    assert closer(tmp_path, stand_in, [])._turn_off(TEMPLATES) == CLOSED
-    assert len(stand_in.clicks) == 1
+    assert set_up(tmp_path, stand_in) == CLOSED
+    assert stand_in.clicks == [TOGGLE, PLUS]
 
 
 class Mouse:
-    """A stand-in for Windows' mouse; ``nudge`` is the viewer's own movement."""
+    """A stand-in for Windows' mouse, moved by the viewer all the time."""
 
-    def __init__(self, nudge: int = 0) -> None:
+    def __init__(self, held_after: int | None = None) -> None:
         self.at = (400, 300)
-        self.nudge = nudge
-        self.buttons: list[int] = []
+        self.held_after = held_after  # clicks until the viewer presses something
+        self.pressed: list[tuple[int, tuple[int, int]]] = []
 
     def SetCursorPos(self, x: int, y: int) -> None:  # noqa: N802
-        self.at = (x + self.nudge, y)
-        self.nudge = 0
+        self.at = (x, y)
 
     def GetCursorPos(self, point) -> None:  # noqa: N802
         point._obj.x, point._obj.y = self.at
 
     def GetAsyncKeyState(self, _key: int) -> int:  # noqa: N802
-        return 0
+        return -1 if len(self.pressed) // 2 == self.held_after else 0
 
     def mouse_event(self, flag: int, *_rest: int) -> None:
-        self.buttons.append(flag)
+        self.pressed.append((flag, self.at))
 
 
-@pytest.mark.parametrize(("nudge", "buttons", "end"), [
-    (0, [2, 4], (400, 300)), (2, [2, 4], (402, 300)), (60, [], (460, 300)),
-])
-def test_the_pointer_goes_back_and_a_moved_mouse_is_not_clicked(nudge, buttons, end) -> None:
+@pytest.mark.parametrize(("held_after", "spots"), [(None, 2), (1, 1), (0, 0)])
+def test_the_pointer_is_held_on_each_button_and_goes_back(
+    monkeypatch: pytest.MonkeyPatch, held_after: int | None, spots: int
+) -> None:
     game_screen = freecamera.GameScreen()
-    mouse = game_screen._user32 = Mouse(nudge)
-    assert game_screen.click(1880, 66) is bool(buttons)
-    assert mouse.buttons == buttons
-    assert mouse.at == end
+    mouse = game_screen._user32 = Mouse(held_after)
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        mouse.at = (mouse.at[0] + 30, mouse.at[1] + 9)
+
+    monkeypatch.setattr(
+        freecamera, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+    places = [(1880, 66), (1892, 212)]
+    assert game_screen.click(places) == spots
+    assert mouse.pressed == [(flag, at) for at in places[:spots] for flag in (2, 4)]
+    assert mouse.at == (400, 300)
+    assert now[0] < 0.6
 
 
 def test_it_waits_for_the_match_of_the_session_just_launched(tmp_path: Path) -> None:

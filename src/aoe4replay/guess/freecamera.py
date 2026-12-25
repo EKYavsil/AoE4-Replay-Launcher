@@ -1,15 +1,16 @@
-"""Turn the replay's Free Camera off, so the viewer sees what Target looked at.
+"""Set the replay up: Free Camera off, so the viewer sees what Target looked at,
+and one step faster than the 1x it starts at.
 
-The game always starts a replay with Free Camera on and offers no setting,
-launch option or dependable key for it. What it does have is a toggle in the
-replay panel, which is glued to the top right corner of the screen: only its
-size changes, with the resolution and the player's interface scale. So the
-toggle is looked for in a picture of the game's own window, over every size it
-can have, and clicked only when it is there and on.
+The game always starts a replay like that and offers no setting, launch option
+or dependable key for either. What it does have is a replay panel with both
+buttons, glued to the top right corner of the screen: only its size changes,
+with the resolution and the player's interface scale. So the Free Camera toggle
+is looked for in a picture of the game's own window, over every size it can
+have; it also tells where the + button of the speed is.
 
 Anything in doubt means no click at all: the game not in front, a key or mouse
-button held down, a mouse in use, or a toggle that isn't recognised twice in a
-row. Once the toggle was seen off, it is the viewer's: it isn't touched again.
+button held down, or a toggle that isn't recognised twice in a row. Once the
+toggle was seen off it is the viewer's, and + is pressed only once.
 """
 
 from __future__ import annotations
@@ -42,6 +43,8 @@ _FINE = (0.985, 0.99, 0.995, 1.0, 1.005, 1.01, 1.015)
 # Mean difference per channel. The toggle itself scores below 12 at any size;
 # everything else, a dimmed or covered panel included, scores well above.
 _LIMIT = 14.0
+# The + button of the same panel, given like the toggle.
+_PLUS_FROM_RIGHT, _PLUS_FROM_TOP = 57, 426
 
 _MATCH_STARTED = "GAME -- Starting mission:"
 
@@ -59,6 +62,15 @@ class Toggle:
     x: int  # centre, in the picture
     y: int
     score: float
+    scale: float = 1.0
+
+    @property
+    def plus(self) -> tuple[int, int]:
+        """The button that makes the replay faster."""
+        return (
+            round(self.x + (_FROM_RIGHT - _PLUS_FROM_RIGHT) * self.scale),
+            round(self.y + (_PLUS_FROM_TOP - _FROM_TOP) * self.scale),
+        )
 
 
 def _templates() -> dict[bool, Image.Image]:
@@ -95,21 +107,22 @@ def find_toggle(picture: Image.Image, templates: dict[bool, Image.Image]) -> Tog
 
     scale = min(measure(base * step) for step in _SCALES)[2]
     reach = max(1, round(3 * scale))
-    score, on, _, x, y = min(
+    score, on, exact, x, y = min(
         measure(scale * factor, dx, dy)
         for factor in _FINE
         for dx in range(-reach, reach + 1)
         for dy in range(-reach, reach + 1)
     )
-    return Toggle(on, round(x), round(y), round(score, 1)) if score < _LIMIT else None
+    if score >= _LIMIT:
+        return None
+    return Toggle(on, round(x), round(y), round(score, 1), exact)
 
 
 class GameScreen:
-    """The game's window: its picture, and one click in it."""
+    """The game's window: its picture, and clicks in it."""
 
     _HELD_KEYS = (0x01, 0x02, 0x04, 0x10, 0x11, 0x12)  # mouse buttons, Shift, Ctrl, Alt
     _QUERY_LIMITED = 0x1000
-    _DRIFT = 3  # px the pointer may be off before the viewer counts as moving it
 
     def __init__(self) -> None:
         # Private handles, so these prototypes stay out of the panel's own calls.
@@ -168,51 +181,53 @@ class GameScreen:
         """The viewer is holding a mouse button or a modifier key."""
         return any(self._user32.GetAsyncKeyState(key) < 0 for key in self._HELD_KEYS)
 
-    def pointer(self) -> tuple[int, int]:
-        """Where the mouse pointer is on the screen."""
-        at = wintypes.POINT()
-        self._user32.GetCursorPos(ctypes.byref(at))
-        return at.x, at.y
+    def _hold(self, x: int, y: int, seconds: float) -> None:
+        """Keep the pointer there, whatever the viewer does with the mouse."""
+        until = time.monotonic() + seconds
+        while True:
+            self._user32.SetCursorPos(x, y)
+            if time.monotonic() >= until:
+                return
+            time.sleep(0.005)
 
-    def click(self, x: int, y: int) -> bool:
-        """Click there and put the pointer back where it was.
+    def click(self, spots: list[tuple[int, int]]) -> int:
+        """Click each spot and put the pointer back where it was.
 
-        False, without a click, when the viewer moved the mouse meanwhile: the
-        click would have landed somewhere else.
+        Returns how many were clicked. The rest is left out when the viewer
+        presses something meanwhile: it would become another kind of click.
         """
-        before = self.pointer()
-        self._user32.SetCursorPos(x, y)
-        time.sleep(0.15)
-        now = self.pointer()
-        undisturbed = (
-            max(abs(now[0] - x), abs(now[1] - y)) <= self._DRIFT and not self.busy()
-        )
-        if undisturbed:
+        before = wintypes.POINT()
+        self._user32.GetCursorPos(ctypes.byref(before))
+        clicked = 0
+        for x, y in spots:
+            self._hold(x, y, 0.12)  # the button has to notice the pointer first
+            if self.busy():
+                break
             self._user32.mouse_event(0x0002, 0, 0, 0, 0)
-            time.sleep(0.06)
+            self._hold(x, y, 0.06)
             self._user32.mouse_event(0x0004, 0, 0, 0, 0)
-            time.sleep(0.15)
-            now = self.pointer()
-        # The viewer's own movement in the meantime is kept.
-        self._user32.SetCursorPos(before[0] + now[0] - x, before[1] + now[1] - y)
-        return undisturbed
+            self._hold(x, y, 0.05)
+            clicked += 1
+        self._user32.SetCursorPos(before.x, before.y)
+        return clicked
 
 
 class FreeCameraCloser:
-    """Waits for the replay to start, then turns Free Camera off once.
+    """Waits for the replay to start, then sets it up once: Free Camera off, 2x.
 
     Create it before the game is launched (the log's earlier content is then
     behind it), :meth:`start` it with the launch and :meth:`stop` it when the
-    replay is over. ``on_result`` gets one of the outcomes above, on this
-    object's own thread.
+    replay is over. ``on_result`` gets what became of Free Camera, one of the
+    outcomes above, on this object's own thread.
     """
 
     LOG_POLL = 0.25
     LOOK_EVERY = 0.4
+    LOOK_AGAIN = 0.1     # once something was recognised
     LOOK_FOR = 60.0      # s after the match started
-    STILL_FOR = 0.3      # s the mouse has to rest before a click
     AFTER_CLICK = 0.6
     MAX_CLICKS = 5
+    FASTER_WITHIN = 6.0  # s after the match started; later the speed is the viewer's
 
     def __init__(
         self, log_path: Path, on_result: Callable[[str], None], screen: GameScreen | None = None
@@ -243,7 +258,7 @@ class FreeCameraCloser:
         if self._screen is None:
             self._screen = GameScreen()
         self._screen.use_real_pixels()
-        return self._turn_off(_templates())
+        return self._set_up(_templates())
 
     def _wait_for_match(self) -> bool:
         ours = False  # the log was rewritten: this is the session just launched
@@ -254,24 +269,15 @@ class FreeCameraCloser:
                 return True
         return False
 
-    def _mouse_rests(self) -> bool:
-        """The viewer isn't using the mouse; watched for a moment."""
-        start = self._screen.pointer()
-        for _ in range(6):
-            if self._screen.busy() or self._stop.wait(self.STILL_FOR / 6):
-                return False
-            if self._screen.pointer() != start:
-                return False
-        return not self._screen.busy()
-
-    def _turn_off(self, templates: dict[bool, Image.Image]) -> str:
+    def _set_up(self, templates: dict[bool, Image.Image]) -> str:
         screen = self._screen
-        deadline = time.monotonic() + self.LOOK_FOR
+        started = time.monotonic()
         clicks = 0
+        faster = False   # + was pressed
         recognised = False
         seen: bool | None = None  # the state the previous look found
-        while time.monotonic() < deadline:
-            if self._stop.wait(self.LOOK_EVERY):
+        while time.monotonic() < started + self.LOOK_FOR:
+            if self._stop.wait(self.LOOK_EVERY if seen is None else self.LOOK_AGAIN):
                 return STOPPED
             window = screen.in_front()
             toggle = None
@@ -285,18 +291,20 @@ class FreeCameraCloser:
                 seen = toggle.on  # believed only when the next look agrees
                 continue
             recognised = True
-            if not toggle.on:
+            spots = [(toggle.x, toggle.y)] if toggle.on else []
+            if not faster and time.monotonic() < started + self.FASTER_WITHIN:
+                spots.append(toggle.plus)
+            if not spots:
                 return CLOSED if clicks else ALREADY_OFF
-            if clicks == self.MAX_CLICKS:
+            if toggle.on and clicks == self.MAX_CLICKS:
                 return STILL_ON
-            if not self._mouse_rests() or screen.in_front() != window:
+            if screen.busy() or screen.in_front() != window:
                 continue
             seen = None
-            if not screen.click(left + toggle.x, top + toggle.y):
-                continue
-            clicks += 1
-            log.info("Free Camera toggle clicked at %d, %d (score %.1f)",
-                     toggle.x, toggle.y, toggle.score)
+            clicked = screen.click([(left + x, top + y) for x, y in spots])
+            log.info("Replay panel clicked at %s (score %.1f)", spots[:clicked], toggle.score)
+            clicks += toggle.on and clicked > 0
+            faster = faster or toggle.plus in spots[:clicked]
             if self._stop.wait(self.AFTER_CLICK):
                 return STOPPED
         return STILL_ON if recognised else NOT_FOUND
