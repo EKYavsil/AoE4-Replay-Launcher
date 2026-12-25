@@ -283,6 +283,30 @@ def test_a_match_the_log_says_nothing_about_counts_as_started_in_the_end(
     assert started[0] >= 0.05
 
 
+@pytest.mark.parametrize("at_once", [True, False], ids=["one look", "two looks"])
+def test_a_game_closed_while_loading_never_started_the_match(
+    tmp_path: Path, at_once: bool
+) -> None:
+    log = tmp_path / "warnings.log"
+    log.write_text("old session\n", encoding="utf-8")
+    events: list[str] = []
+    waiting = closer(tmp_path, Screen(on=True), events)
+    start = "GAME -- Starting mission: map\n"
+    log.write_text(
+        "new\n[GameApp] Requesting game quit with reason: Presentation\n"
+        + (start if at_once else ""), encoding="utf-8",
+    )
+    if not at_once:
+        def finish_loading() -> None:
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(start)
+
+        threading.Timer(0.1, finish_loading).start()
+        threading.Timer(0.4, waiting.stop).start()
+    assert waiting._work() == STOPPED
+    assert events == []
+
+
 def test_a_replay_that_ends_first_stops_the_wait(tmp_path: Path) -> None:
     events: list[str] = []
     waiting = closer(tmp_path, Screen(on=True), events)

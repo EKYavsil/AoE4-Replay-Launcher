@@ -273,7 +273,12 @@ class FreeCameraCloser:
         while not self._stop.wait(self.LOG_POLL):
             was_reset, lines = self._tail.poll()
             ours = ours or was_reset
-            started = ours and any(_MATCH_STARTED in line for line in lines)
+            news = next(
+                (line for line in lines if _MATCH_STARTED in line or gamelog._QUIT in line), ""
+            ) if ours else ""
+            if gamelog._QUIT in news:
+                return False  # it still finishes loading, and says so, before it closes
+            started = bool(news)
             if not told and (started or time.monotonic() > launched + self.SURELY_STARTED):
                 told = True
                 self._on_started()
