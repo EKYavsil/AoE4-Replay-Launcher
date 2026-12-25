@@ -177,8 +177,11 @@ class GuessTab:
 
     def _prepare(self, current: game.Round) -> None:
         """Pick and download this match in the background."""
+        if current.match is not None:  # it no longer plays
+            self._remove(current.match)
         current.state = game.SEARCHING
         current.match = None
+        current.watched = False
         token = self._token
         self._show()
 

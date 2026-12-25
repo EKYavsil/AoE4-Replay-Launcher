@@ -242,6 +242,23 @@ def test_a_match_for_an_older_game_version_is_replaced_not_played(
     assert tab.game.current.match.game_id != before
 
 
+def test_a_replaced_match_has_to_be_watched_too(
+    tab: ui.GuessTab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tab.new_game()
+    tab.watch(tab.game.current)
+    tab.panel._playing = False
+    tab.playback_finished()
+    old = tab.game.current.match.path
+    monkeypatch.setattr(service, "_is_current_build", lambda _cfg, _path: False)
+    tab.watch(tab.game.current)
+    assert not old.exists()
+    assert not tab.can_guess
+    tab.entry.text = "1000"
+    tab.guess()
+    assert tab.game.current.number == 1
+
+
 def test_a_game_nobody_watched_yet_is_not_replaced(tab: ui.GuessTab) -> None:
     assert tab.can_start
     tab.new_game()
