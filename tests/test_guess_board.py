@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image, ImageFilter
 
 from aoe4replay import panel
 from aoe4replay.guess import TAB_NAME, board, game
@@ -72,3 +73,11 @@ def test_only_the_guessing_game_hides_the_replay_list() -> None:
     for name in panel._TAB_ORDER:
         host._active_tab = name
         assert shown(host) is (name != TAB_NAME)
+
+
+@pytest.mark.parametrize("radius", [1, 2, 3, 6, 13])
+def test_thickened_lettering_is_what_a_maximum_filter_gives(radius: int) -> None:
+    mask = Image.new("L", (90, 70))
+    mask.paste(Image.effect_noise((50, 30), 90), (20, 20))
+    expected = mask.filter(ImageFilter.MaxFilter(radius * 2 + 1))
+    assert panel._thickened(mask, radius).tobytes() == expected.tobytes()

@@ -84,7 +84,6 @@ from PIL import (  # noqa: E402
     ImageChops,
     ImageDraw,
     ImageEnhance,
-    ImageFilter,
     ImageFont,
     ImageGrab,
     ImageTk,
@@ -240,6 +239,29 @@ def _result_column_bounds(
     return tuple(bounds)
 
 
+def _thickened(mask: Image.Image, radius: int) -> Image.Image:
+    """``mask`` with every shape ``radius`` pixels larger on all sides.
+
+    The same picture as a MaxFilter of that size, whose time grows with the
+    square of the radius: laying the mask over itself, each time twice as far
+    apart, takes a few passes.
+    """
+
+    span = radius * 2
+    size = (mask.width + span, mask.height + span)
+    grown = Image.new("L", size)
+    grown.paste(mask, (0, 0))
+    for across in (True, False):
+        reached = 0
+        while reached < span:
+            step = min(reached + 1, span - reached)
+            moved = Image.new("L", size)
+            moved.paste(grown, (step, 0) if across else (0, step))
+            grown = ImageChops.lighter(grown, moved)
+            reached += step
+    return grown.crop((radius, radius, radius + mask.width, radius + mask.height))
+
+
 def _metallic_gold_from_mask(mask: Image.Image, *, outline: bool = True) -> Image.Image:
     """Fill an antialiased text mask with a restrained, embossed gold finish.
 
@@ -272,7 +294,7 @@ def _metallic_gold_from_mask(mask: Image.Image, *, outline: bool = True) -> Imag
 
     if outline:
         radius = max(1, round(height * 0.018))
-        expanded = mask.filter(ImageFilter.MaxFilter(radius * 2 + 1))
+        expanded = _thickened(mask, radius)
         border = ImageChops.subtract(expanded, mask)
         shadow = Image.new("L", mask.size, 0)
         shadow.paste(expanded, (max(1, radius), max(1, radius)))
