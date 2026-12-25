@@ -75,6 +75,45 @@ def test_only_the_guessing_game_hides_the_replay_list() -> None:
         assert shown(host) is (name != TAB_NAME)
 
 
+def _switched(start: str, name: str) -> list[str]:
+    """What a tab switch does, in order."""
+    steps: list[str] = []
+
+    def tab(own: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            pack=lambda **_k: steps.append(f"show {own}"),
+            pack_forget=lambda: steps.append(f"hide {own}") if own == start else None,
+        )
+
+    host = SimpleNamespace(
+        _active_tab=start, profile_tab=tab("Profile games"), custom_tab=tab("Custom games"),
+        h2h_tab=tab("Head-to-head"), saved_tab=tab("Saved builds"), guess_tab=tab(TAB_NAME),
+        _reference_layout_signature=start != TAB_NAME,
+        update_idletasks=lambda: steps.append("settle"),
+        _refresh_saved_builds=lambda: None, _draw_header_navigation=lambda: None,
+        _place_notification_bar=lambda: None, _schedule_stable_snapshot=lambda _ms: None,
+    )
+
+    def lay_out() -> None:
+        steps.append("lay out")
+        host._reference_layout_signature = host._active_tab != TAB_NAME
+
+    host._layout_reference_canvas = lay_out
+    panel.Panel._switch_tab(host, name)
+    return steps
+
+
+@pytest.mark.parametrize(("start", "name"), [
+    ("Profile games", TAB_NAME), (TAB_NAME, "Saved builds"),
+])
+def test_a_tab_is_shown_once_its_room_has_its_final_size(start: str, name: str) -> None:
+    assert _switched(start, name) == [f"hide {start}", "lay out", "settle", f"show {name}"]
+
+
+def test_tabs_of_the_same_size_switch_without_waiting() -> None:
+    assert "settle" not in _switched("Profile games", "Custom games")
+
+
 @pytest.mark.parametrize("radius", [1, 2, 3, 6, 13])
 def test_thickened_lettering_is_what_a_maximum_filter_gives(radius: int) -> None:
     mask = Image.new("L", (90, 70))

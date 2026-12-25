@@ -3771,18 +3771,22 @@ class Panel(ctk.CTk):
         self._active_tab = name
         if name == "Saved builds":
             self._refresh_saved_builds()
-        for tab_name, frame in (
-            ("Profile games", self.profile_tab),
-            ("Custom games", self.custom_tab),
-            ("Head-to-head", self.h2h_tab),
-            ("Saved builds", self.saved_tab),
-            (GUESS_TAB, self.guess_tab),
-        ):
-            if tab_name == name:
-                frame.pack(fill="both", expand=True)
-            else:
+        tabs = {
+            "Profile games": self.profile_tab,
+            "Custom games": self.custom_tab,
+            "Head-to-head": self.h2h_tab,
+            "Saved builds": self.saved_tab,
+            GUESS_TAB: self.guess_tab,
+        }
+        for tab_name, frame in tabs.items():
+            if tab_name != name:
                 frame.pack_forget()
+        before = self._reference_layout_signature
         self._layout_reference_canvas()  # one tab takes the replay list's room
+        if self._reference_layout_signature != before:
+            # Settle the new room first, or the tab is drawn for the old one too.
+            self.update_idletasks()
+        tabs[name].pack(fill="both", expand=True)
         self._draw_header_navigation()
         self._place_notification_bar()
         self._schedule_stable_snapshot(260)
