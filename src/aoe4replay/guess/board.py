@@ -723,7 +723,8 @@ class Board:
         if notice is not None:
             return
         record = self.tab.record
-        score = f"{playing.score:,}" if playing is not None else "-"
+        guessed = playing is not None and playing.rounds[0].state == game.GUESSED
+        score = f"{playing.score:,}" if guessed else "-"
         best = f"{record.best:,}" if record.games else "-"
         for x, name, icon, value, colour in (
             (width - 250, "SCORE", "score", score, theme.TEXT),
