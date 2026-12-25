@@ -217,11 +217,15 @@ class FreeCameraCloser:
 
     Create it before the game is launched (the log's earlier content is then
     behind it), :meth:`start` it with the launch and :meth:`stop` it when the
-    replay is over. ``on_result`` gets what became of Free Camera, one of the
-    outcomes above, on this object's own thread.
+    replay is over. ``on_started`` is called once the match is on the screen and
+    ``on_result`` gets what became of Free Camera, one of the outcomes above;
+    both on this object's own thread.
     """
 
     LOG_POLL = 0.25
+    # s after the launch. A match opens in about 30; should the log ever stop
+    # telling, it counts as started by now.
+    SURELY_STARTED = 90.0
     LOOK_EVERY = 0.4
     LOOK_AGAIN = 0.1     # once something was recognised
     LOOK_FOR = 60.0      # s after the match started
@@ -230,10 +234,12 @@ class FreeCameraCloser:
     FASTER_WITHIN = 6.0  # s after the match started; later the speed is the viewer's
 
     def __init__(
-        self, log_path: Path, on_result: Callable[[str], None], screen: GameScreen | None = None
+        self, log_path: Path, on_result: Callable[[str], None],
+        on_started: Callable[[], None] = lambda: None, screen: GameScreen | None = None,
     ) -> None:
         self._tail = gamelog.LogTail(log_path)
         self._on_result = on_result
+        self._on_started = on_started
         self._screen = screen
         self._stop = threading.Event()
 
@@ -261,11 +267,17 @@ class FreeCameraCloser:
         return self._set_up(_templates())
 
     def _wait_for_match(self) -> bool:
+        launched = time.monotonic()
+        told = False
         ours = False  # the log was rewritten: this is the session just launched
         while not self._stop.wait(self.LOG_POLL):
             was_reset, lines = self._tail.poll()
             ours = ours or was_reset
-            if ours and any(_MATCH_STARTED in line for line in lines):
+            started = ours and any(_MATCH_STARTED in line for line in lines)
+            if not told and (started or time.monotonic() > launched + self.SURELY_STARTED):
+                told = True
+                self._on_started()
+            if started:
                 return True
         return False
 

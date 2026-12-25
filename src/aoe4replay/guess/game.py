@@ -74,6 +74,7 @@ class Round:
     number: int
     state: str = WAITING
     match: Match | None = None
+    launched: bool = False  # the game was opened with it, even if it never got to the match
     watched: bool = False
     guess: int | None = None
 

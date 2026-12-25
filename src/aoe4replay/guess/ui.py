@@ -37,6 +37,7 @@ class GuessTab:
         self.new_best = False  # the finished game beat an earlier best score
         self._token = 0  # bumped per game: answers for an older one are dropped
         self._closer: freecamera.FreeCameraCloser | None = None
+        self.opening: game.Round | None = None  # launched, but not on the screen yet
         data = panel.cfg.project_root / "data"
         self._folder = data / FOLDER
         # Matches prepared for a game that was never finished.
@@ -60,10 +61,11 @@ class GuessTab:
 
     @property
     def can_start(self) -> bool:
-        """A new game would differ from this one: until a match was watched it
-        would only throw away hidden matches and download others."""
+        """A new game would differ from this one: until a match was opened it
+        would only throw away hidden matches and download others. One that never
+        starts in the game must not hold the player here."""
         return not self.panel._playing and (
-            self.game is None or any(r.watched for r in self.game.rounds)
+            self.game is None or any(r.launched for r in self.game.rounds)
         )
 
     # ---- the game ---------------------------------------------------------
@@ -95,7 +97,7 @@ class GuessTab:
             self.panel._info(TAB_NAME, "The match is not ready yet.")
             return
         if not current.watched:
-            self.panel._info(TAB_NAME, "Press Watch and look at the match first.")
+            self.panel._info(TAB_NAME, "You can guess once the match has started in the game.")
             return
         value = game.parse_guess(self.entry.get())
         if value is None:
@@ -148,14 +150,26 @@ class GuessTab:
         closer = freecamera.FreeCameraCloser(
             panel.cfg.documents / gamelog.LOG_NAME,
             lambda result: panel.after(0, self._camera_done, result),
+            lambda: panel.after(0, self._match_started, current),
         )
         panel._play(path)
         if not panel._playing:
             return  # refused, and the panel has said why
-        current.watched = True
-        self.record.saw(current.match.game_id)
+        current.launched = True
+        if not current.watched:
+            self.opening = current
         self._closer = closer
         closer.start()
+        self._show()
+
+    def _match_started(self, current: game.Round) -> None:
+        """The match is on the screen: from now on it can be guessed."""
+        if self.opening is not current:
+            return  # seen before, or its replay is over already
+        self.opening = None
+        current.watched = True
+        self.record.saw(current.match.game_id)
+        _log.info("Match %d started in the game", current.number)
         self._show()
 
     def playback_finished(self) -> None:
@@ -163,6 +177,10 @@ class GuessTab:
         if self._closer is not None:
             self._closer.stop()
             self._closer = None
+        if self.opening is not None:
+            _log.info("Match %d never started in the game", self.opening.number)
+            self.opening = None
+            self._show()
 
     def close(self) -> None:
         """The launcher is closing: leave no replay behind."""
@@ -181,7 +199,7 @@ class GuessTab:
             self._remove(current.match)
         current.state = game.SEARCHING
         current.match = None
-        current.watched = False
+        current.launched = current.watched = False
         token = self._token
         self._show()
 

@@ -63,13 +63,17 @@ class Host:
 
 class Camera:
     made: list[Camera] = []
+    starts = True  # the match opens in the game at once
 
-    def __init__(self, _log: Path, on_result) -> None:
-        self.on_result, self.running, self.used = on_result, False, False
+    def __init__(self, _log: Path, on_result, on_started) -> None:
+        self.on_result, self.on_started = on_result, on_started
+        self.running, self.used = False, False
         Camera.made.append(self)
 
     def start(self) -> None:
         self.running = self.used = True
+        if self.starts:
+            self.on_started()
 
     def stop(self) -> None:
         self.running = False
@@ -90,7 +94,7 @@ def tab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ui.GuessTab:
     Camera.made = []
     made = object.__new__(ui.GuessTab)
     made.panel = Host(tmp_path)
-    made.game, made._token, made._closer = None, 0, None
+    made.game, made._token, made._closer, made.opening = None, 0, None, None
     made.record = game.Record(tmp_path / "record.json")
     made.entry = Entry()
     made._show = lambda: None
@@ -211,6 +215,42 @@ def test_no_guess_before_the_match_was_watched(tab: ui.GuessTab) -> None:
     tab.guess()
     assert tab.game.current.number == 1
     assert len(tab.panel.said) == 2
+
+
+def test_a_match_can_be_guessed_once_it_started_in_the_game(
+    tab: ui.GuessTab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Camera, "starts", False)
+    tab.new_game()
+    current = tab.game.current
+    tab.watch(current)
+    assert tab.opening is current
+    assert not tab.can_guess
+    tab.entry.text = "1000"
+    tab.guess()
+    assert tab.game.current is current
+    assert tab.record.seen == []
+    Camera.made[-1].on_started()
+    assert tab.opening is None
+    assert tab.can_guess
+    assert tab.record.seen == [current.match.game_id]
+
+
+def test_a_game_closed_before_the_match_started_does_not_count(
+    tab: ui.GuessTab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Camera, "starts", False)
+    tab.new_game()
+    tab.watch(tab.game.current)
+    tab.panel._playing = False
+    tab.playback_finished()
+    Camera.made[-1].on_started()  # too late
+    assert tab.opening is None
+    assert not tab.can_guess
+    assert tab.can_start  # it may never start: a new game is the way out
+    monkeypatch.setattr(Camera, "starts", True)
+    tab.watch(tab.game.current)
+    assert tab.can_guess
 
 
 def test_a_wrong_entry_changes_nothing(tab: ui.GuessTab) -> None:

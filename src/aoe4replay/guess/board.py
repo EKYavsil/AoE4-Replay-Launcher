@@ -493,10 +493,11 @@ class Board:
                 "▶  Watch again" if shown.watched and not locked else "▶  Watch", "green",
                 None if locked else lambda: tab.watch(shown), 24,
             )
-            self._write(
-                x, note, "Guess whenever you are ready" if shown.watched else "Ready to watch",
-                15, theme.TEXT_SOFT if shown.watched else theme.MUTED,
+            text = (
+                "Guess whenever you are ready" if shown.watched
+                else "Opening the match in the game" if shown is tab.opening else "Ready to watch"
             )
+            self._write(x, note, text, 15, theme.TEXT_SOFT if shown.watched else theme.MUTED)
         else:
             text = "Finding a match"
             font = self.panel._canvas_font(max(_SMALLEST_TEXT, round(20 * scale)))

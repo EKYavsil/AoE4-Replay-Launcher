@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -110,7 +112,7 @@ def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def closer(tmp_path: Path, stand_in: Screen, results: list[str]) -> FreeCameraCloser:
-    return FreeCameraCloser(tmp_path / "warnings.log", results.append, stand_in)
+    return FreeCameraCloser(tmp_path / "warnings.log", results.append, screen=stand_in)
 
 
 def set_up(tmp_path: Path, stand_in: Screen) -> str:
@@ -214,17 +216,33 @@ def test_it_waits_for_the_match_of_the_session_just_launched(tmp_path: Path) -> 
     log.write_text("old session\n", encoding="utf-8")
     results: list[str] = []
     waiting = closer(tmp_path, Screen(on=True), results)
+    waiting._on_started = lambda: results.append("started")
     with log.open("a", encoding="utf-8") as fh:
         fh.write("GAME -- Starting mission: left over\n")
     assert waiting._tail.poll()[0] is False
     log.write_text("new\nGAME -- Starting mission: map\n", encoding="utf-8")
     waiting._run()
-    assert results == [CLOSED]
+    assert results == ["started", CLOSED]
+
+
+def test_a_match_the_log_says_nothing_about_counts_as_started_in_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FreeCameraCloser, "SURELY_STARTED", 0.05)
+    started: list[float] = []
+    waiting = closer(tmp_path, Screen(on=True), [])
+    began = time.monotonic()
+    waiting._on_started = lambda: started.append(time.monotonic() - began)
+    threading.Timer(0.3, waiting.stop).start()
+    assert waiting._wait_for_match() is False
+    assert len(started) == 1
+    assert started[0] >= 0.05
 
 
 def test_a_replay_that_ends_first_stops_the_wait(tmp_path: Path) -> None:
     results: list[str] = []
     waiting = closer(tmp_path, Screen(on=True), results)
+    waiting._on_started = lambda: results.append("started")
     waiting.stop()
     waiting._run()
     assert results == [STOPPED]
