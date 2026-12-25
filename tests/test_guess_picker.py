@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import threading
 from pathlib import Path
 
 import pytest
@@ -134,6 +135,27 @@ def test_a_match_without_a_rating_takes_the_players_present_one(
     world.rating, world.profile = in_match, profile
     match = picker.Picker(tmp_path, lambda: (), random.Random(1)).pick(VERSION)
     assert match.target.rating == rating
+
+
+def test_a_slow_answer_about_the_rating_does_not_hold_the_match_back(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = World(monkeypatch)
+    world.rating = None
+    answered = threading.Event()
+
+    def page(url: str, strict: bool = False) -> object:
+        if "/players/" in url:
+            answered.wait(30)
+        return world.page(url, strict)
+
+    monkeypatch.setattr(aoe4world, "_get_json", page)
+    monkeypatch.setattr(picker, "_RATING_WAIT", 0.05)
+    match = picker.Picker(tmp_path, lambda: (), random.Random(1)).pick(VERSION)
+    assert not answered.is_set()
+    answered.set()
+    assert match.path.is_file()
+    assert match.target.rating is None
 
 
 def test_target_is_the_first_player_in_the_replay_not_in_the_listing(

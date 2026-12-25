@@ -16,6 +16,7 @@ import contextlib
 import logging
 import random
 import statistics
+import threading
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
@@ -38,6 +39,8 @@ _NEAR = 100             # MMR between the drawn level and the match
 _PLAYERS_PER_LEVEL = 8
 _LEVELS = 3
 _DOWNLOADS_PER_PLAYER = 2
+
+_RATING_WAIT = 5.0      # s; the match is not held back for a badge any longer
 
 _LADDER = "rm_solo"
 _DEFAULT_PAGES = 380    # until the first answer says how many there are
@@ -133,8 +136,18 @@ def suitable(game: dict, version: int) -> tuple[Side, Side] | None:
 
 def _rating_now(profile_id: int) -> int | None:
     """The player's ladder rating today. Matches from before their placement in
-    the season come without one. None while they still have no league."""
-    data = aoe4world._get_json(f"{aoe4world._API}/players/{profile_id}")
+    the season come without one. None while they still have no league, or when
+    the answer takes too long."""
+    answer: list[object] = []
+    asking = threading.Thread(
+        target=lambda: answer.append(
+            aoe4world._get_json(f"{aoe4world._API}/players/{profile_id}")
+        ),
+        name="guess-rating", daemon=True,
+    )
+    asking.start()
+    asking.join(_RATING_WAIT)
+    data = answer[0] if answer else None
     modes = data.get("modes") if isinstance(data, dict) else None
     solo = modes.get(_LADDER) if isinstance(modes, dict) else None
     return _whole(solo.get("rating")) if isinstance(solo, dict) else None
