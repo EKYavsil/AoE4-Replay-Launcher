@@ -21,7 +21,8 @@ from aoe4replay.guess.freecamera import (
 )
 
 TEMPLATES = freecamera._templates()
-find_toggle = freecamera.find_toggle  # the real one; the tests below stand in for it
+# The real ones; the tests below stand in for them.
+find_toggle, says_1x = freecamera.find_toggle, freecamera.says_1x
 
 
 def screen(width: int, height: int, on: bool | None, interface: float = 1.0) -> Image.Image:
@@ -58,6 +59,25 @@ def test_nothing_is_found_where_there_is_no_toggle(picture: Image.Image) -> None
     assert find_toggle(picture, TEMPLATES) is None
 
 
+@pytest.mark.parametrize("scale", [0.35, 0.5, 0.67, 1.0, 1.5])
+def test_only_the_normal_speed_is_taken_for_it(scale: float) -> None:
+    one = freecamera._normal_speed()
+    toggle = freecamera.Toggle(False, round(600 * scale), round(100 * scale), 1.0, scale)
+    left, top, right, bottom = (
+        round(600 * scale + 80 * scale - 230 * scale), round(369 * scale),
+        round(600 * scale + 80 * scale - 199 * scale), round(417 * scale),
+    )
+    with Image.open(freecamera.ASSETS / "speed-1.png") as source:
+        digit = source.convert("RGB").resize((right - left, bottom - top))
+    panel = Image.new("RGB", (round(700 * scale), round(500 * scale)), digit.getpixel((0, 0)))
+    assert not says_1x(panel, toggle, one)
+    panel.paste(digit, (left, top))
+    assert says_1x(panel, toggle, one)
+    panel.paste(digit.transpose(Image.Transpose.ROTATE_90).resize(digit.size), (left, top))
+    assert not says_1x(panel, toggle, one)
+    assert not says_1x(Image.new("RGB", (40, 30)), toggle, one)
+
+
 TOGGLE, PLUS = (100 + 1880, 50 + 66), (100 + 1892, 50 + 212)  # on the screen
 
 
@@ -71,6 +91,7 @@ class Screen:
         self.front = True
         self.held = False
         self.spoiled = 0  # clicks the viewer gets in the way of
+        self.missed = 0   # presses of + that land beside it
         self.clicks: list[tuple[int, int]] = []
 
     def use_real_pixels(self) -> None: ...
@@ -80,7 +101,7 @@ class Screen:
 
     def picture(self, _window: int) -> tuple[Image.Image, int, int]:
         shown = Image.new("RGB", (1920, 1080))
-        shown.info.update(on=self.on)
+        shown.info.update(on=self.on, speed=self.speed)
         return shown, 100, 50
 
     def busy(self) -> bool:
@@ -93,7 +114,10 @@ class Screen:
         self.clicks += spots
         if self.reacts:
             self.on = self.on is not (TOGGLE in spots)
-            self.speed *= 2 if PLUS in spots else 1
+            if PLUS in spots and self.missed:
+                self.missed -= 1
+            elif PLUS in spots:
+                self.speed *= 2
         return len(spots)
 
 
@@ -109,6 +133,9 @@ def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
         return None if on is None else freecamera.Toggle(on, 1880, 66, 1.0, 0.5)
 
     monkeypatch.setattr(freecamera, "find_toggle", quick_find)
+    monkeypatch.setattr(
+        freecamera, "says_1x", lambda picture, _toggle, _one: picture.info["speed"] == 1
+    )
 
 
 def closer(tmp_path: Path, stand_in: Screen, events: list[str]) -> FreeCameraCloser:
@@ -138,7 +165,23 @@ def test_a_toggle_that_does_not_react_is_given_up(tmp_path: Path) -> None:
     stand_in = Screen(reacts=False)
     assert set_up(tmp_path, stand_in) == STILL_ON
     assert stand_in.clicks.count(TOGGLE) == FreeCameraCloser.MAX_CLICKS
-    assert stand_in.clicks.count(PLUS) == 1  # a second press could be one too many
+    assert stand_in.clicks.count(PLUS) == FreeCameraCloser.MAX_CLICKS
+
+
+@pytest.mark.parametrize("missed", [1, 3])
+def test_the_speed_is_tried_again_until_it_changed(tmp_path: Path, missed: int) -> None:
+    stand_in = Screen(on=True)
+    stand_in.missed = missed
+    assert set_up(tmp_path, stand_in) == CLOSED
+    assert stand_in.clicks == [TOGGLE, PLUS] + [PLUS] * missed
+    assert stand_in.speed == 2
+
+
+def test_a_speed_that_does_not_change_is_given_up(tmp_path: Path) -> None:
+    stand_in = Screen(on=True)
+    stand_in.missed = 99
+    assert set_up(tmp_path, stand_in) == CLOSED
+    assert stand_in.clicks.count(PLUS) == FreeCameraCloser.MAX_CLICKS
 
 
 @pytest.mark.parametrize(("on", "result", "clicks"), [
@@ -220,6 +263,21 @@ class Mouse:
         self.at = (400, 300)
         self.held_after = held_after  # clicks until the viewer presses something
         self.pressed: list[tuple[int, tuple[int, int]]] = []
+        self.limits = self.whole = (0, 0, 3840, 2160)
+
+    def move(self, x: int, y: int) -> None:
+        left, top, right, bottom = self.limits
+        self.at = (min(max(self.at[0] + x, left), right - 1),
+                   min(max(self.at[1] + y, top), bottom - 1))
+
+    def GetClipCursor(self, rect) -> None:  # noqa: N802
+        box = rect._obj
+        box.left, box.top, box.right, box.bottom = self.limits
+
+    def ClipCursor(self, rect) -> None:  # noqa: N802
+        box = rect._obj
+        self.limits = (box.left, box.top, box.right, box.bottom)
+        self.move(0, 0)
 
     def SetCursorPos(self, x: int, y: int) -> None:  # noqa: N802
         self.at = (x, y)
@@ -241,10 +299,12 @@ def test_the_pointer_is_held_on_each_button_and_goes_back(
     game_screen = freecamera.GameScreen()
     mouse = game_screen._user32 = Mouse(held_after)
     now = [0.0]
+    moved: list[tuple[int, int]] = []
 
     def sleep(seconds: float) -> None:
         now[0] += seconds
-        mouse.at = (mouse.at[0] + 30, mouse.at[1] + 9)
+        mouse.move(30, 9)
+        moved.append(mouse.at)
 
     monkeypatch.setattr(
         freecamera, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
@@ -252,7 +312,9 @@ def test_the_pointer_is_held_on_each_button_and_goes_back(
     places = [(1880, 66), (1892, 212)]
     assert game_screen.click(places) == spots
     assert mouse.pressed == [(flag, at) for at in places[:spots] for flag in (2, 4)]
+    assert set(moved) <= set(places)  # it never got off the button
     assert mouse.at == (400, 300)
+    assert mouse.limits == mouse.whole
     assert now[0] < 0.6
 
 

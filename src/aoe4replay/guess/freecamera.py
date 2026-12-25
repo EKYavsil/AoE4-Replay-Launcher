@@ -10,7 +10,8 @@ have; it also tells where the + button of the speed is.
 
 Anything in doubt means no click at all: the game not in front, a key or mouse
 button held down, or a toggle that isn't recognised twice in a row. Once the
-toggle was seen off it is the viewer's, and + is pressed only once.
+toggle was seen off it is the viewer's, and + is pressed again only while the
+panel still says 1X.
 """
 
 from __future__ import annotations
@@ -45,6 +46,11 @@ _FINE = (0.985, 0.99, 0.995, 1.0, 1.005, 1.01, 1.015)
 _LIMIT = 14.0
 # The + button of the same panel, given like the toggle.
 _PLUS_FROM_RIGHT, _PLUS_FROM_TOP = 57, 426
+# The digit of the speed next to it: left, top, right, bottom, given the same way.
+_DIGIT = (230, 402, 199, 450)
+_DIGIT_SAMPLE = (10, 16)
+# Mean difference from a 1: about 10 at the smallest sizes, 35 for other digits.
+_DIGIT_LIMIT = 18.0
 
 _MATCH_STARTED = "GAME -- Starting mission:"
 
@@ -79,6 +85,31 @@ def _templates() -> dict[bool, Image.Image]:
         with Image.open(ASSETS / name) as source:
             found[on] = source.convert("RGB").resize(_SAMPLE, Image.Resampling.BILINEAR)
     return found
+
+
+def _normal_speed() -> Image.Image:
+    with Image.open(ASSETS / "speed-1.png") as source:
+        return source.convert("L").resize(_DIGIT_SAMPLE, Image.Resampling.BILINEAR)
+
+
+def says_1x(picture: Image.Image, toggle: Toggle, one: Image.Image) -> bool:
+    """Whether the panel the toggle belongs to shows the speed a replay starts at."""
+    left, top, right, bottom = _DIGIT
+    shifts = [step * toggle.scale for step in (-4, -2, 0, 2, 4)]
+
+    def difference(dx: float, dy: float) -> float:
+        box = (
+            toggle.x + (_FROM_RIGHT - left) * toggle.scale + dx,
+            toggle.y + (top - _FROM_TOP) * toggle.scale + dy,
+            toggle.x + (_FROM_RIGHT - right) * toggle.scale + dx,
+            toggle.y + (bottom - _FROM_TOP) * toggle.scale + dy,
+        )
+        if box[0] < 0 or box[1] < 0 or box[2] > picture.width or box[3] > picture.height:
+            return 255.0
+        digit = picture.resize(_DIGIT_SAMPLE, Image.Resampling.BILINEAR, box).convert("L")
+        return ImageStat.Stat(ImageChops.difference(digit, one)).mean[0]
+
+    return min(difference(dx, dy) for dx in shifts for dy in shifts) < _DIGIT_LIMIT
 
 
 def find_toggle(picture: Image.Image, templates: dict[bool, Image.Image]) -> Toggle | None:
@@ -134,6 +165,9 @@ class GameScreen:
         ]
         user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.GetClipCursor.argtypes = user32.ClipCursor.argtypes = [
+            ctypes.POINTER(wintypes.RECT)
+        ]
         user32.GetAsyncKeyState.restype = ctypes.c_short
         user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
@@ -183,8 +217,11 @@ class GameScreen:
 
     def _hold(self, x: int, y: int, seconds: float) -> None:
         """Keep the pointer there, whatever the viewer does with the mouse."""
+        spot = wintypes.RECT(x, y, x + 1, y + 1)
         until = time.monotonic() + seconds
         while True:
+            # Repeated, as the game may set limits of its own.
+            self._user32.ClipCursor(ctypes.byref(spot))
             self._user32.SetCursorPos(x, y)
             if time.monotonic() >= until:
                 return
@@ -196,19 +233,23 @@ class GameScreen:
         Returns how many were clicked. The rest is left out when the viewer
         presses something meanwhile: it would become another kind of click.
         """
-        before = wintypes.POINT()
+        before, limits = wintypes.POINT(), wintypes.RECT()
         self._user32.GetCursorPos(ctypes.byref(before))
+        self._user32.GetClipCursor(ctypes.byref(limits))
         clicked = 0
-        for x, y in spots:
-            self._hold(x, y, 0.12)  # the button has to notice the pointer first
-            if self.busy():
-                break
-            self._user32.mouse_event(0x0002, 0, 0, 0, 0)
-            self._hold(x, y, 0.06)
-            self._user32.mouse_event(0x0004, 0, 0, 0, 0)
-            self._hold(x, y, 0.05)
-            clicked += 1
-        self._user32.SetCursorPos(before.x, before.y)
+        try:
+            for x, y in spots:
+                self._hold(x, y, 0.12)  # the button has to notice the pointer first
+                if self.busy():
+                    break
+                self._user32.mouse_event(0x0002, 0, 0, 0, 0)
+                self._hold(x, y, 0.06)
+                self._user32.mouse_event(0x0004, 0, 0, 0, 0)
+                self._hold(x, y, 0.05)
+                clicked += 1
+        finally:
+            self._user32.ClipCursor(ctypes.byref(limits))
+            self._user32.SetCursorPos(before.x, before.y)
         return clicked
 
 
@@ -293,7 +334,9 @@ class FreeCameraCloser:
         ready = 0.0      # when it takes clicks again
         away = False
         clicks = 0
-        faster = False   # + was pressed
+        presses = 0      # of +
+        faster = False   # and it worked
+        one = _normal_speed()
         recognised = False
         seen: bool | None = None  # the state the previous look found
         while watched < self.LOOK_FOR:
@@ -320,7 +363,11 @@ class FreeCameraCloser:
                 continue
             recognised = True
             spots = [(toggle.x, toggle.y)] if toggle.on else []
-            if not faster and watched < self.FASTER_WITHIN:
+            if presses and not faster:
+                faster = not says_1x(picture, toggle, one)
+            if not faster and presses < self.MAX_CLICKS and (
+                presses or watched < self.FASTER_WITHIN
+            ):
                 spots.append(toggle.plus)
             if not spots:
                 return CLOSED if clicks else ALREADY_OFF
@@ -332,7 +379,7 @@ class FreeCameraCloser:
             clicked = screen.click([(left + x, top + y) for x, y in spots])
             log.info("Replay panel clicked at %s (score %.1f)", spots[:clicked], toggle.score)
             clicks += toggle.on and clicked > 0
-            faster = faster or toggle.plus in spots[:clicked]
+            presses += toggle.plus in spots[:clicked]
             if self._stop.wait(self.AFTER_CLICK):
                 return STOPPED
         return STILL_ON if recognised else NOT_FOUND
