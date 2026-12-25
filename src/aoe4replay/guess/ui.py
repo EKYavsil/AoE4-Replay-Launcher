@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 import customtkinter as ctk
 
 from .. import gamelog, launch, service
-from .. import ui_theme as theme
 from . import TAB_NAME, freecamera, game, picker
 from .board import Board
 
@@ -26,8 +25,6 @@ _log = logging.getLogger(__name__)
 
 RECORD_FILE = "guess-the-elo.json"
 FOLDER = "guess-the-elo"
-# Short: it shares the strip with the title.
-_CAMERA_REMINDER = "! Turn Free Camera off in the game (top right)"
 
 
 class GuessTab:
@@ -149,7 +146,6 @@ class GuessTab:
         # Made before the launch, so the log's earlier content is behind it.
         closer = freecamera.FreeCameraCloser(
             panel.cfg.documents / gamelog.LOG_NAME,
-            lambda result: panel.after(0, self._camera_done, result),
             lambda: panel.after(0, self._match_started, current),
         )
         panel._play(path)
@@ -186,10 +182,6 @@ class GuessTab:
         """The launcher is closing: leave no replay behind."""
         self._token += 1
         shutil.rmtree(self._folder, ignore_errors=True)
-
-    def _camera_done(self, result: str) -> None:
-        if result in (freecamera.NOT_FOUND, freecamera.STILL_ON) and self.panel._playing:
-            self.panel.notify.configure(text=_CAMERA_REMINDER, text_color=theme.LOSS)
 
     # ---- getting matches --------------------------------------------------
 

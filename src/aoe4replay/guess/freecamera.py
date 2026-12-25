@@ -217,9 +217,8 @@ class FreeCameraCloser:
 
     Create it before the game is launched (the log's earlier content is then
     behind it), :meth:`start` it with the launch and :meth:`stop` it when the
-    replay is over. ``on_started`` is called once the match is on the screen and
-    ``on_result`` gets what became of Free Camera, one of the outcomes above;
-    both on this object's own thread.
+    replay is over. ``on_started`` is called on this object's own thread once the
+    match is on the screen.
     """
 
     LOG_POLL = 0.25
@@ -234,11 +233,10 @@ class FreeCameraCloser:
     FASTER_WITHIN = 6.0  # s after the match started; later the speed is the viewer's
 
     def __init__(
-        self, log_path: Path, on_result: Callable[[str], None],
-        on_started: Callable[[], None] = lambda: None, screen: GameScreen | None = None,
+        self, log_path: Path, on_started: Callable[[], None],
+        screen: GameScreen | None = None,
     ) -> None:
         self._tail = gamelog.LogTail(log_path)
-        self._on_result = on_result
         self._on_started = on_started
         self._screen = screen
         self._stop = threading.Event()
@@ -256,7 +254,6 @@ class FreeCameraCloser:
             log.warning("Free Camera could not be checked", exc_info=True)
             result = NOT_FOUND
         log.info("Free Camera: %s", result)
-        self._on_result(result)
 
     def _work(self) -> str:
         if not self._wait_for_match():

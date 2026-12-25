@@ -65,8 +65,8 @@ class Camera:
     made: list[Camera] = []
     starts = True  # the match opens in the game at once
 
-    def __init__(self, _log: Path, on_result, on_started) -> None:
-        self.on_result, self.on_started = on_result, on_started
+    def __init__(self, _log: Path, on_started) -> None:
+        self.on_started = on_started
         self.running, self.used = False, False
         Camera.made.append(self)
 

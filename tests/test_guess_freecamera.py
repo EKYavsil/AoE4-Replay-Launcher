@@ -111,8 +111,10 @@ def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(freecamera, "find_toggle", quick_find)
 
 
-def closer(tmp_path: Path, stand_in: Screen, results: list[str]) -> FreeCameraCloser:
-    return FreeCameraCloser(tmp_path / "warnings.log", results.append, screen=stand_in)
+def closer(tmp_path: Path, stand_in: Screen, events: list[str]) -> FreeCameraCloser:
+    return FreeCameraCloser(
+        tmp_path / "warnings.log", lambda: events.append("started"), stand_in
+    )
 
 
 def set_up(tmp_path: Path, stand_in: Screen) -> str:
@@ -214,15 +216,14 @@ def test_the_pointer_is_held_on_each_button_and_goes_back(
 def test_it_waits_for_the_match_of_the_session_just_launched(tmp_path: Path) -> None:
     log = tmp_path / "warnings.log"
     log.write_text("old session\n", encoding="utf-8")
-    results: list[str] = []
-    waiting = closer(tmp_path, Screen(on=True), results)
-    waiting._on_started = lambda: results.append("started")
+    events: list[str] = []
+    waiting = closer(tmp_path, Screen(on=True), events)
     with log.open("a", encoding="utf-8") as fh:
         fh.write("GAME -- Starting mission: left over\n")
     assert waiting._tail.poll()[0] is False
     log.write_text("new\nGAME -- Starting mission: map\n", encoding="utf-8")
-    waiting._run()
-    assert results == ["started", CLOSED]
+    assert waiting._work() == CLOSED
+    assert events == ["started"]
 
 
 def test_a_match_the_log_says_nothing_about_counts_as_started_in_the_end(
@@ -240,21 +241,19 @@ def test_a_match_the_log_says_nothing_about_counts_as_started_in_the_end(
 
 
 def test_a_replay_that_ends_first_stops_the_wait(tmp_path: Path) -> None:
-    results: list[str] = []
-    waiting = closer(tmp_path, Screen(on=True), results)
-    waiting._on_started = lambda: results.append("started")
+    events: list[str] = []
+    waiting = closer(tmp_path, Screen(on=True), events)
     waiting.stop()
-    waiting._run()
-    assert results == [STOPPED]
+    assert waiting._work() == STOPPED
+    assert events == []
 
 
-def test_a_failure_is_reported_as_not_found(tmp_path, monkeypatch) -> None:
-    results: list[str] = []
-    waiting = closer(tmp_path, Screen(on=True), results)
+def test_a_failure_only_goes_to_the_log(tmp_path, monkeypatch, caplog) -> None:
+    waiting = closer(tmp_path, Screen(on=True), [])
 
     def broken() -> bool:
         raise OSError("no log")
 
     monkeypatch.setattr(waiting, "_wait_for_match", broken)
     waiting._run()
-    assert results == [NOT_FOUND]
+    assert "Free Camera could not be checked" in caplog.text
