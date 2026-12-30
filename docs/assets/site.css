@@ -174,11 +174,14 @@ h1 {
 }
 
 .button {
+  min-width: 230px;
+  border: 1px solid transparent;
   min-height: 44px;
   padding: 11px 16px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   font-weight: 700;
   text-decoration: none;
   transition: transform 160ms ease, background 160ms ease, border-color 160ms ease;

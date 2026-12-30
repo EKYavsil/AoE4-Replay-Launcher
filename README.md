@@ -1,198 +1,194 @@
 # AoE4 Replay Launcher
 
-Watch **old Age of Empires IV replays** that the current game version can no
-longer open.
+Play **any kind of Age of Empires IV replay**: current, old, custom, or modded.
+When a patch has made a replay incompatible with your game, the launcher reads
+the game version from the replay and rebuilds that version from official Steam
+files.
 
-Age of Empires IV replays (`.rec`) only work with the exact game build on which
-they were recorded. AoE4 Replay Launcher identifies that build, reconstructs it
-from official Steam depot files, and launches the game using the replay's
-original date so the historical version can run correctly.
+**Requirements** · Windows and Age of Empires IV installed through Steam. Your own copy works, and so does one shared with you through Steam Families.
 
-Replays recorded on your currently installed patch open immediately—no download
-or Steam sign-in required.
+| Replay type | Supported | What to expect |
+|---|:---:|---|
+| **Current patch** | ✅ | Plays immediately, with no game files to download and no Steam sign-in. |
+| **Past patches** | ✅ | Plays on the exact build used to record the match, prepared for you. |
+| **Custom games** | ✅ | Browse recent matches in their own tab or import a replay file. |
+| **Modded games** | ✅ | Plays with the mods it was recorded with, and links to any that are missing. |
 
-> **Windows only.** Requires a legitimately owned Steam copy of Age of Empires IV.
-
-## Download
+## Download and installation
 
 ### [⬇️ Download AoE4 Replay Launcher](https://github.com/EKYavsil/AoE4-Replay-Launcher/releases/latest/download/AoE4ReplayLauncher.zip)
 
-Download the ZIP, extract the **entire folder** to a writable location such as
-your Desktop, and run **`AoE4 Replay Launcher.exe`** (in the main folder). The
-launcher updates itself automatically when new versions are released.
+1. Extract the **entire ZIP** to a writable location such as your Desktop.
+   Avoid `Program Files` and don't run the launcher from inside the archive.
+2. Double-click **`AoE4 Replay Launcher.exe`** in the main folder.
+   The copy in the `current` subfolder starts automatically.
+3. When prompted, allow a one-time Steam restart so the launcher can apply the game's
+   [Steam launch options](#how-the-launcher-starts-the-game).
 
-> The application is not code-signed. Windows SmartScreen may appear on first
-> launch. Select **More info**, then **Run anyway**.
+> [!WARNING]
+> **Windows SmartScreen** may show “Windows protected your PC” because the
+> release is unsigned. This warning is common for free, open-source apps
+> distributed without a digital signature. If you downloaded the launcher
+> from this repository, select **More info** → **Run anyway**.
 
-![AoE4 Replay Launcher](docs/main.png)
+**Built in the open.** The ZIP isn't put together on someone's computer.
+GitHub Actions builds it straight from the source code in this repository, only
+after the automated tests pass, and publishes it itself. You can read the
+[build steps](https://github.com/EKYavsil/AoE4-Replay-Launcher/blob/main/.github/workflows/release.yml)
+and see [every build](https://github.com/EKYavsil/AoE4-Replay-Launcher/actions/workflows/release.yml).
 
-## Highlights
+![AoE4 Replay Launcher desktop panel](docs/main.png)
 
-- Find, download, import, and play replays from a desktop panel.
-- Browse a player's games or list head-to-head matches between two players.
-- Automatically reconstruct the exact historical build required by a replay.
-- Store historical build data efficiently in a deduplicated
-  [restic](https://restic.net/) repository.
-- Cache builds for reuse or save selected builds for instant offline playback.
-- Automatically update the replay-to-build map as new patches are released.
-- Keep itself up to date—the launcher checks for and installs new releases on startup.
+## Features
 
-## How it works
+- **Find a match.** Search by player name or profile ID, browse match history
+  by page, or filter by date, game mode, and civilization. Select two players to
+  see their head-to-head games. You can also find a player’s custom games
+  in a separate tab and download their replays.
+- **Check match details.** See the date, mode, map, civilizations, and winner
+  before downloading a replay.
+- **Watch or import replays.** Download matches through the official Relic API
+  or open local `.rec` and `.gz` files. Play or delete downloads from the panel.
+- **Read the match chat.** Open the chat of a downloaded replay without
+  starting the game. The launcher also gathers the other players' messages
+  while their replays are still available.
+- **Play Guess the Elo.** Watch three ranked 1v1 replays with player names
+  hidden. Guess the target player’s MMR in each match to earn up to 15,000
+  points per round.
+- **Manage disk space.** Check how much space saved builds use and keep
+  selected versions ready for offline playback.
 
-```text
-   replay.rec
-       │  read the recorded game build
-       ▼
-   build map ──► resolve the Steam depot manifest
-       │
-       ▼
-   Steam depots ──► download the required historical files
-       │
-       ▼
-   restic repository ──► restore the build's delta
-       │
-       ▼
-   compose launch build = current Steam install (hardlinked seed)
-                        + restored historical delta (hardlinked)
-       │
-       ▼
-   launch through Steam (a real game session) using the replay's date (RunAsDate)
-```
+**Looking for an older custom game?** Relic only shows each player’s ten
+most recent custom games, even if you browse more pages. Import the replay
+file manually if the match is missing.
 
-The restic repository stores only the files that differ from the current live
-installation—the build's **delta**. At launch, unchanged files are hardlinked
-from your normal AoE4 installation and combined with the restored historical
-files. This avoids keeping a complete copy of the game for every patch.
+**Missing a mod?** The game can silently fall back to its default rules,
+causing playback to diverge from the original match. The launcher blocks
+playback and shows the missing mod's name and page. Subscribe to the mod
+in the game's Mods browser, then try again.
 
-The first launch of a historical build may require a Steam download, followed by
-restoration and composition on disk. Download time depends mainly on your
-connection; composition time depends mainly on SSD or disk performance. Once the
-delta is stored, it does not need to be downloaded again.
+## Guess the Elo
 
-Composed builds are cached while the launcher is open. After playback, you can
-also **save** a build to keep it across sessions for instant, offline reuse.
-Unsaved composed builds are cleaned up when the launcher closes, while their
-deduplicated data remains in restic and can be reconstructed later.
-Does not require re-downloading.
+Can you tell a player's rating from the way they play? Each game hides the
+players' names in three random ranked 1v1 matches drawn from across the
+ladder. All three matches use your installed game version.
 
-A scheduled job records newly released Steam manifests, and the launcher
-refreshes its build map at startup. Newly released patches can therefore be
-supported without requiring a new application release.
+![Guess the Elo with three ranked matches](docs/guess-the-elo.png)
 
-## Launching through Steam
+1. Select **New Game**, then press **Watch** on the first match.
+2. Watch **Target**. The launcher turns off Free Camera so you see where
+   the player was looking.
+3. Enter your MMR estimate and select **Lock in guess** at any point during
+   playback. The match card reveals the players, map, and actual MMR.
+4. Repeat for the remaining two matches and try to beat your saved best score.
 
-Age of Empires IV must be started **by Steam** to receive a full game session.
-A build launched as a plain process gets a degraded session and crashes part-way
-through longer replays, so the launcher routes playback through Steam itself.
-
-To do this, it installs a small, persistent **Launch Options wrapper** on the
-game in Steam (applied with a one-time Steam restart). When you watch an old
-replay, the launcher asks Steam to start the game; Steam runs the wrapper, which
-then starts the reconstructed historical build—through RunAsDate for the replay's
-date—inside a real Steam session. Replays on your current build are launched the
-same way, directly through Steam.
-
-The wrapper points at a tiny native helper, **`steamshim.exe`**, kept in your
-`%LocalAppData%` folder rather than inside the launcher folder. This keeps normal
-Steam **Play** working no matter what: when no replay is requested—or even if you
-move or delete the launcher—the helper simply passes Steam's normal launch
-through to the game unchanged. Any custom Steam launch options you already had are
-preserved and reapplied.
+A guess within **25 MMR** earns **5,000 points**. Outside that range, the
+score drops by 10 points per MMR of error and reaches zero at 500 MMR off.
+A perfect game earns **15,000 points**.
 
 ## Steam sign-in and privacy
 
-Steam authentication is requested only when files from a historical build must
-be downloaded. Steam requires the account to own Age of Empires IV before those
-depot files can be accessed.
+The launcher asks you to sign in only when it needs to download historical
+game files. Steam verifies that your account has access to Age of Empires IV,
+owned or shared through Steam Families, before providing them.
 
-The recommended method is the Steam Mobile QR flow: scan the code and approve
-the sign-in in the Steam app, without entering a password into the launcher. A
-username and password flow is also available when necessary.
+The recommended method is to scan the QR code and approve the sign-in
+in the Steam mobile app. You can also sign in with a username and password
+through the Steam downloader.
 
-Authentication is handled through Steam's downloader flow. The launcher does
-not store your Steam password. Steam's remembered-login data and your account
-name may be cached locally so future downloads can run without another sign-in.
+The launcher never stores your Steam password. It may cache your account
+name and Steam's remembered sign-in data locally for future downloads.
 
-## Desktop panel
+## How it works
 
-Open **`AoE4 Replay Launcher.exe`** from a release build, or
-**`AoE4-Replay-Launcher.vbs`** from a source installation.
+### Rebuilding a historical version
 
-The panel can:
+AoE4 replays require the exact game build used to record them. For an older
+replay, the launcher follows these steps.
 
-- look up a player by name or profile ID and browse their games page by page;
-- filter games by date range;
-- list a player's recent custom-lobby games in their own tab;
-- list head-to-head matches between two players;
-- show each match's date, mode, map, civilizations, and winner;
-- download replays through the official Relic API;
-- import existing `.rec` and `.gz` files;
-- play or delete downloaded replays;
-- manage saved historical builds and display their disk usage.
+```mermaid
+flowchart TD
+    A["Read the build number from the replay"] --> B["Look up the Steam depot manifest"]
+    B --> C{"Is the delta stored locally?"}
+    C -->|No| D["Download required Steam files and store the delta in restic"]
+    D --> E["Restore the delta"]
+    C -->|Yes| E
+    E --> F["Combine historical files with unchanged files from the installed game"]
+    F --> G["Launch through Steam using the replay date"]
+```
 
-> **Custom game replays** have their own tab. Relic's match service returns at
-> most ten of them per player—a ceiling the server imposes, not a page size—so an
-> older custom game still has to be imported by hand, which works as it always did.
+The **delta** contains only files that differ from your current installation.
+The launcher uses hard links to combine unchanged game files with restored
+historical files, avoiding a full copy of the game for every patch.
 
-> **Modded replays need their mod installed.** A replay recorded with mod content
-> does not play back correctly without it: the game quietly substitutes its own
-> rules, and the playback desynchronises from the match that was actually played.
-> The launcher therefore refuses to start such a replay, names the missing mod and
-> links to its page. Subscribe to it in the game's Mods browser—which works while
-> the game is running—and the replay plays normally.
+A scheduled job records new Steam manifests. The launcher refreshes its
+build map at startup so it can support new patches without an application update.
 
-## Getting started
+### How the launcher starts the game
 
-### Release build—no Python or setup required
+Starting AoE4 directly can leave it with an incomplete Steam session and
+cause longer replays to crash. The launcher uses Steam's **Launch Options**
+to run a small helper called `steamshim.exe` inside a full Steam session.
 
-1. [Download the latest **AoE4 Replay Launcher ZIP**](https://github.com/EKYavsil/AoE4-Replay-Launcher/releases/latest/download/AoE4ReplayLauncher.zip).
-   You can also visit the [Releases](https://github.com/EKYavsil/AoE4-Replay-Launcher/releases)
-   page to view previous versions and release notes.
-2. Extract the **entire folder** to a writable location such as your Desktop.
-   Do not run it from inside the archive or place it under `Program Files`.
-3. Double-click **`AoE4 Replay Launcher.exe`** in the main folder. (An
-   identically named copy lives in the `current` subfolder — that's the engine,
-   launched automatically; you don't run it directly.)
+For historical matches, the helper starts the rebuilt game through RunAsDate
+using the replay's original date. Current matches launch directly through Steam.
 
-Keep the extracted folder together. The application stores its configuration,
-downloaded tools, replay data, and restic repository inside this folder, and it
-updates itself automatically when new versions are released. Python is not
-required; external tools are downloaded from their official sources when first
-needed.
+When you press **Play** in Steam without
+requesting a replay, the helper starts the game normally and reapplies any
+custom launch options you already had.
 
-The release is not code-signed. On first run, Windows SmartScreen may display
-**“Windows protected your PC.”** Select **More info**, then **Run anyway**. This
-is expected for an independently distributed open-source application without a
-commercial code-signing certificate.
+### Storage and deduplication
 
-### From source—developers and advanced users
+The first launch of an older build can take time. Your connection determines
+download speed, while disk performance affects how quickly the launcher
+restores files and assembles the build.
+
+| Build state | When you can play again |
+|---|---|
+| **Ready in the current session** | Play again immediately while the launcher remains open. |
+| **Saved after playback** | Play immediately, even offline, across sessions. |
+| **Unsaved when the launcher closes** | The launcher removes the assembled build but keeps the delta in restic. It can rebuild locally without another download. |
+
+AoE4's `.sga` archives are already compressed, but consecutive versions share
+much of the same data. [restic](https://restic.net/) uses content-defined
+deduplication to store shared chunks once. As a result, a Steam download
+can be larger than the space it ultimately adds to the cache.
+
+Measurements from approximately one year of historical builds showed the
+following savings.
+
+| Measurement | Result |
+|---|---:|
+| Raw delta data | ~140 GB |
+| Stored after deduplication | ~55 GB |
+| **Disk space saved** | **~61%** |
+
+## Building from source
 
 ```console
 git clone https://github.com/EKYavsil/AoE4-Replay-Launcher
 cd AoE4-Replay-Launcher
 ```
 
-Run **`setup.bat`**. It locates Python 3.12 or newer—or offers to install it
-through `winget`—creates a virtual environment, installs the project in editable
-mode, and creates `config.local.toml`.
+Run **`setup.bat`** from the repository root. It finds Python 3.12 or newer,
+creates a virtual environment, installs the project in editable mode, and
+creates `config.local.toml`. Changes pulled with `git pull` take effect
+without rerunning setup.
 
-> If Python isn't already installed, the `winget` step may show a Windows
-> permission (UAC) prompt—choose **Yes**, otherwise the Python install can't
-> complete. Alternatively, install Python 3.12+ manually from
-> [python.org](https://www.python.org/downloads/) (tick *Add python.exe to
-> PATH*) first, then run `setup.bat`. Creating the virtual environment and
-> installing the project themselves need no special permissions.
+If Python is missing, setup offers to install it through `winget`, which may
+prompt for administrator approval. You can also install Python 3.12+ from
+[python.org](https://www.python.org/downloads/), select **Add python.exe to
+PATH**, and run setup again. Creating the virtual environment and installing
+the project require no special permissions.
 
-Because the project is installed in editable mode, changes from `git pull` take
-effect without running setup again.
-
-Open the GUI with **`AoE4-Replay-Launcher.vbs`**, or use the CLI:
+Open **`AoE4-Replay-Launcher.vbs`** to start the desktop panel, or play a
+local replay from the command line.
 
 ```console
 aoe4replay watch "C:\path\to\replay.rec"
 ```
 
-## Commands
+## CLI commands
 
 | Command | Purpose |
 |---|---|
@@ -204,36 +200,15 @@ aoe4replay watch "C:\path\to\replay.rec"
 | `aoe4replay list` | List stored builds and restic snapshots. |
 | `aoe4replay reindex` | Rebuild the reusable-file index. |
 
-## Storage and deduplication
-
-Age of Empires IV asset archives (`.sga`) make up most of the historical build
-cache. They are already compressed, so ordinary compression provides little
-benefit. The main reduction comes from **content-defined deduplication**:
-consecutive versions of the same archives share much of their underlying data.
-
-Measurements from the delta cache for approximately one year of historical
-builds:
-
-| Measurement | Size |
-|---|---:|
-| Raw delta data | ~140 GB |
-| Stored after deduplication | ~55 GB |
-| **Disk space saved** | **~61%** |
-
-The first-time Steam download for an individual build may be larger than the
-amount ultimately added to restic because restic reuses chunks already stored
-from other builds.
-
 ## External tools
 
-External executables are downloaded from their official sources when first
-needed rather than embedded in the launcher.
+The launcher downloads these tools from their official sources on first use.
 
-| Tool | Official source | Distribution |
+| Tool | Purpose | Official source |
 |---|---|---|
-| restic | [GitHub releases](https://github.com/restic/restic/releases) | Automatically downloaded; BSD-2-Clause |
-| DepotDownloader | [GitHub releases](https://github.com/SteamRE/DepotDownloader/releases) | Automatically downloaded |
-| RunAsDate | [NirSoft](https://www.nirsoft.net/utils/run_as_date.html) | Complete x64 package automatically downloaded; not bundled |
+| restic (BSD-2-Clause) | Store and restore historical deltas | [GitHub releases](https://github.com/restic/restic/releases) |
+| DepotDownloader | Download historical files from Steam | [GitHub releases](https://github.com/SteamRE/DepotDownloader/releases) |
+| RunAsDate (complete x64 package) | Start historical builds with the replay date | [NirSoft](https://www.nirsoft.net/utils/run_as_date.html) |
 
 ## License and third-party notice
 
